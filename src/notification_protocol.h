@@ -4,8 +4,10 @@
 #include <string_view>
 
 namespace tt {
+enum class ReminderSection { None, General, Traffic, Apps };
 struct NotificationRequest {
     std::optional<ReminderAction> action;
+    ReminderSection section{ReminderSection::General};
 };
 struct ReminderActionWire {
     uint32_t version{1}, kind{};
@@ -19,5 +21,6 @@ ReminderActionWire reminderWire(const ReminderAction &action);
 std::optional<ReminderAction> parseReminderWire(const ReminderActionWire &wire);
 std::wstring reminderTitle(const ReminderEvent &event);
 std::wstring reminderBody(const ReminderEvent &event);
+ReminderSection reminderSection(const ReminderEvent &event);
 std::wstring reminderToastXml(const ReminderEvent &event);
 } // namespace tt

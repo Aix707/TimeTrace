@@ -1,4 +1,5 @@
 #include "platform.h"
+#include "network_storage.h"
 #include <shlobj.h>
 #include <shellapi.h>
 #include <algorithm>
@@ -66,6 +67,32 @@ struct WriteLock {
             throw std::runtime_error(sqlite3_errmsg(db));
     }
 };
+// Count the few statements that should be shared or avoided when refreshing reminders.
+struct ReminderReads {
+    static inline std::atomic<int> metadata{}, daily{}, choices{};
+
+    static int trace(unsigned, void *, void *statement, void *) {
+        const std::string_view sql = sqlite3_sql(static_cast<sqlite3_stmt *>(statement));
+        if (sql.starts_with("SELECT COALESCE(n.name,") && sql.ends_with("WHERE a.id=?1"))
+            ++metadata;
+        if (sql == "SELECT app,sent,received FROM traffic WHERE day=?1")
+            ++daily;
+        if (sql == "SELECT DISTINCT app FROM traffic WHERE app<>''")
+            ++choices;
+        return 0;
+    }
+    static int connect(sqlite3 *db, char **, const sqlite3_api_routines *) {
+        return sqlite3_trace_v2(db, SQLITE_TRACE_STMT, trace, nullptr);
+    }
+    ReminderReads() {
+        require(sqlite3_auto_extension(reinterpret_cast<void (*)()>(connect)) == SQLITE_OK,
+                "Attach statement counters to isolated reminder connections");
+    }
+    ~ReminderReads() {
+        sqlite3_cancel_auto_extension(reinterpret_cast<void (*)()>(connect));
+    }
+    void reset() const { metadata = daily = choices = 0; }
+};
 void observe(Service &service, HWND host, Millis tick, Millis utc) {
     Command command;
     command.sample = {tick, utc, tick, host, GetCurrentProcessId()};
@@ -77,8 +104,15 @@ Snapshot query(Service &service, HWND host, const std::string &day, uint64_t req
     command.day = day;
     command.request = request;
     command.app = selected;
+    command.page = ViewPage::Detail;
     service.send(command);
     return waitSnapshot(host, request);
+}
+void configureUsage(Service &service, HWND host, bool enabled, Millis tick, Millis utc) {
+    Command command{Command::ConfigureUsage};
+    command.enabled = enabled;
+    command.sample = {tick, utc, tick, host, GetCurrentProcessId()};
+    service.send(std::move(command));
 }
 } // namespace
 int wmain() {
@@ -93,7 +127,7 @@ int wmain() {
         require(host != nullptr, "Create isolated message target");
         auto utc = utcNow(), tick = static_cast<Millis>(GetTickCount64());
         // Keep the entire synthetic test on one local day.
-        while (localDay(utc + 60000) != localDay(utc))
+        while (localDay(utc + 65000) != localDay(utc))
             utc -= 60000;
         auto day = localDay(utc);
         {
@@ -166,20 +200,143 @@ int wmain() {
             snapshot = waitSnapshot(host, final.request);
             require(snapshot.total == 0 && snapshot.catalog.empty(),
                     "Clear resets usage and hides classifications without records");
-            Command paused;
-            paused.sample = {tick + 60000, utc + 60000,           tick + 60000,
-                             host,         GetCurrentProcessId(), true};
-            service.send(paused);
+            configureUsage(service, host, false, tick + 60000, utc + 60000);
+            observe(service, host, tick + 61000, utc + 61000);
             final.request = 10003;
             service.send(final);
             snapshot = waitSnapshot(host, final.request);
-            require(snapshot.total == 0 && snapshot.paused,
-                    "Paused observations do not accumulate after clear");
+            require(snapshot.total == 0 && !snapshot.usageEnabled,
+                    "Disabled usage does not accumulate after clear");
         }
         {
             Storage db(dir / L"data.db");
-            require(db.getSetting("paused") == "1" && db.snapshot(day, false).total == 0,
+            require(db.getSetting("usage.enabled") == "0" && db.snapshot(day, false).total == 0,
                     "Service shutdown flushes state in the isolated profile");
+        }
+        {
+            for (unsigned combination = 0; combination < 4; ++combination) {
+                const auto folder = dir / (L"upgrade-" + std::to_wstring(combination));
+                const bool paused = (combination & 2) != 0;
+                const bool network = (combination & 1) != 0;
+                {
+                    Storage old(folder / L"data.db");
+                    old.setSetting("paused", paused ? "1" : "0");
+                    old.setSetting("network.enabled", network ? "1" : "0");
+                }
+                for (unsigned launch = 0; launch < 2; ++launch) {
+                    Service service(folder, host);
+                    const auto snapshot = query(service, host, day, 11001);
+                    require(snapshot.usageEnabled == !paused &&
+                                snapshot.network.status.enabled == (network && !paused),
+                            "Upgrade preserves effective statistics settings through restart");
+                }
+                Storage upgraded(folder / L"data.db");
+                require(upgraded.getSetting("paused").empty(), "Migrated setting is removed");
+            }
+        }
+        {
+            const auto folder = dir / L"switches";
+            {
+                Storage db(folder / L"data.db");
+                db.setSetting("network.enabled", "1");
+                db.setReminder({}, 10000);
+            }
+            Service service(folder, host);
+            observe(service, host, tick, utc);
+            observe(service, host, tick + 1000, utc + 1000);
+            configureUsage(service, host, false, tick + 1500, utc + 1500);
+            observe(service, host, tick + 2500, utc + 2500);
+            const auto disabled = query(service, host, day, 12001);
+            require(!disabled.usageEnabled && disabled.total == 1500 &&
+                        disabled.reminders.front().used == 0 && disabled.network.status.enabled,
+                    "Usage switch closes the interval, resets rest and leaves traffic enabled");
+            configureUsage(service, host, true, tick + 3000, utc + 3000);
+            observe(service, host, tick + 3500, utc + 3500);
+            const auto resumed = query(service, host, day, 12002);
+            require(resumed.usageEnabled && resumed.total == 2000 &&
+                        resumed.reminders.front().used == 500 && resumed.network.status.enabled,
+                    "Usage resumes with a new rest interval and no backfill");
+            Command disableNetwork{Command::ConfigureNetwork};
+            disableNetwork.enabled = false;
+            service.send(disableNetwork);
+            observe(service, host, tick + 4000, utc + 4000);
+            const auto offline = query(service, host, day, 12003);
+            require(offline.usageEnabled && !offline.network.status.enabled && offline.total == 2500,
+                    "Turning off network statistics leaves foreground timing active");
+            Command reminders{Command::Query};
+            reminders.page = ViewPage::Reminders;
+            reminders.day = day;
+            reminders.request = 12004;
+            service.send(reminders);
+            const auto view = waitSnapshot(host, reminders.request);
+            require(view.total == 0 && view.buckets.empty() && view.catalog.empty() &&
+                        !view.network.reminderChoicesLoaded && view.network.reminderChoices.empty() &&
+                        view.reminders.front().used == 1000,
+                    "Reminder view reads current rules without period data");
+        }
+        {
+            auto folder = dir / L"network-reminder-read";
+            const auto file = folder / L"network.db";
+            {
+                Storage db(folder / L"data.db");
+                db.app({"used", L"Used app", {}});
+                db.save({{"used", utc, 500}});
+                db.setReminder("used", 60000);
+                NetworkStorage network(file);
+                network.setRule({{}, 8 * networkGB, true});
+                network.setRule({"used", 2 * networkGB, true});
+            }
+            auto backup = folder / L"saved.db";
+            std::filesystem::rename(file, backup);
+            {
+                NetworkStorage unsupported(file);
+            }
+            {
+                WriteLock change(file);
+                change.exec("PRAGMA user_version=99");
+                change.exec("COMMIT");
+            }
+            ReminderReads reads;
+            Service service(folder, host);
+            Command query{Command::Query};
+            query.page = ViewPage::Reminders;
+            query.day = shiftDay(day, -7);
+            query.weekly = true;
+            query.request = 12005;
+            query.reminderChoices = true;
+            service.send(query);
+            auto failed = waitSnapshot(host, query.request);
+            require(failed.ready && failed.network.reminderReadFailed &&
+                        failed.network.reminders.empty() && failed.reminders.size() == 2 &&
+                        failed.network.reminderChoicesLoaded && failed.network.reminderChoices.size() == 1,
+                    "Unreadable network reminder data keeps time rules and on-demand choices usable");
+            std::filesystem::remove(file);
+            std::filesystem::rename(backup, file);
+            ++query.request;
+            query.reminderChoices = false;
+            reads.reset();
+            service.send(query);
+            auto recovered = waitSnapshot(host, query.request);
+            require(!recovered.network.reminderReadFailed &&
+                        recovered.network.totalReminder.rule.threshold == 8 * networkGB &&
+                        recovered.network.reminders.size() == 1 &&
+                        recovered.network.reminders.front().rule.threshold == 2 * networkGB,
+                    "Successful reread restores both existing network thresholds");
+            require(reads.metadata == 1 && reads.daily == 1 && reads.choices == 0,
+                    "First valid reminder refresh shares one metadata lookup and loads today once");
+            reads.reset();
+            ++query.request;
+            service.send(query);
+            const auto refreshed = waitSnapshot(host, query.request);
+            require(refreshed.ready && reads.metadata == 1 && reads.daily == 0 && reads.choices == 0,
+                    "Warm reminder refresh avoids rescanning traffic and loading choices");
+            ++query.request;
+            query.reminderChoices = true;
+            service.send(query);
+            const auto withChoices = waitSnapshot(host, query.request);
+            require(withChoices.network.reminderChoicesLoaded && reads.choices == 1,
+                    "Opening the add dialog runs a single candidate query");
+            require(service.finish(), "Network reminder read failure never overwrites the database");
         }
         {
             auto folder = dir / L"failed-start";
@@ -368,6 +525,7 @@ int wmain() {
                     "Member management explicitly loads icons and shares identical paths");
             Command reminders{Command::Query};
             reminders.day = shiftDay(day, -1);
+            reminders.page = ViewPage::Reminders;
             reminders.request = 60003;
             reminders.iconApps = {"app:icon-primary"};
             service.send(reminders);
@@ -428,8 +586,13 @@ int wmain() {
             delete reinterpret_cast<ReminderEvent *>(message.lParam);
     }
     DestroyWindow(host);
+    const auto networkFixture = dir / L"network-reminder-read";
+    for (auto name : {L"network.db", L"network.db-wal", L"network.db-shm", L"saved.db"})
+        std::filesystem::remove(networkFixture / name);
     for (auto child : {L"", L"registration", L"midnight", L"reminder", L"mapping",
-                       L"failed-start", L"icons"}) {
+                       L"failed-start", L"icons", L"switches", L"network-reminder-read",
+                       L"upgrade-0", L"upgrade-1",
+                       L"upgrade-2", L"upgrade-3"}) {
         auto folder = dir / child;
         for (auto name : {L"data.db", L"data.db-wal", L"data.db-shm"})
             std::filesystem::remove(folder / name);

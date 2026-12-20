@@ -10,8 +10,11 @@ bool showToast(const ReminderEvent &event) {
         winrt::Windows::Data::Xml::Dom::XmlDocument xml;
         xml.LoadXml(reminderToastXml(event));
         auto toast = winrt::Windows::UI::Notifications::ToastNotification(xml);
-        toast.Tag(std::to_wstring(event.rule.id));
-        toast.Group(L"reminders");
+        // Untagged network alerts can coexist when several rules reach their threshold together.
+        if (event.rule.kind != ReminderKind::Network) {
+            toast.Tag(std::to_wstring(event.rule.id));
+            toast.Group(L"reminders");
+        }
         auto notifier =
             winrt::Windows::UI::Notifications::ToastNotificationManager::CreateToastNotifier(
                 L"TimeTrace.Desktop");

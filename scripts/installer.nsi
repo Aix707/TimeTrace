@@ -6,7 +6,10 @@ Name "TimeTrace"
 !ifndef APP_VERSION
 !error "Use scripts/Build.ps1 -Package to supply APP_VERSION."
 !endif
-OutFile "..\dist\TimeTrace-${APP_VERSION}-Setup.exe"
+!ifndef APP_DIST
+!define APP_DIST "..\dist"
+!endif
+OutFile "${APP_DIST}\TimeTrace-${APP_VERSION}-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\TimeTrace"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
@@ -47,7 +50,7 @@ Section "TimeTrace" SEC_APP
     SetRegView 64
     ; Stage the new executable so a running copy is stopped before any installed file changes.
     InitPluginsDir
-    File /oname=$PLUGINSDIR\TimeTrace.exe "..\dist\TimeTrace.exe"
+    File /oname=$PLUGINSDIR\TimeTrace.exe "${APP_DIST}\TimeTrace.exe"
     ClearErrors
     ExecWait '"$PLUGINSDIR\TimeTrace.exe" --stop' $0
     ${If} ${Errors}
@@ -99,6 +102,19 @@ Section "Uninstall"
       SetErrorLevel 1
       Abort
     ${EndIf}
+    ClearErrors
+    IfSilent 0 +3
+      ExecWait '"$INSTDIR\TimeTrace.exe" --unregister-network --silent' $0
+      Goto check_network_removal
+    ExecWait '"$INSTDIR\TimeTrace.exe" --unregister-network' $0
+check_network_removal:
+    ${If} ${Errors}
+    ${OrIf} $0 != 0
+      IfSilent +2
+        MessageBox MB_OK|MB_ICONSTOP "无法移除网络采集组件。请在 Windows 授权后重试。"
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
 stopped:
     Delete "$SMPROGRAMS\TimeTrace.lnk"
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TimeTrace"
@@ -111,5 +127,5 @@ keep_registration:
     Delete "$INSTDIR\README.md"
     Delete "$INSTDIR\Uninstall.exe"
     RMDir "$INSTDIR"
-    ; Preserve local history and reminder settings.
+    ; Preserve local history, network records and reminder settings.
 SectionEnd

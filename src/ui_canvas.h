@@ -14,7 +14,7 @@ using Microsoft::WRL::ComPtr;
 namespace theme {
 constexpr UINT32 blue = 0x007AFF, green = 0x34C759, red = 0xFF3B30;
 constexpr UINT32 indigo = 0x5856D6, orange = 0xFF9500, pink = 0xFF2D55;
-constexpr UINT32 purple = 0xAF52DE, teal = 0x5AC8FA, yellow = 0xFFCC00, gray = 0x8E8E93;
+constexpr UINT32 purple = 0xAF52DE;
 constexpr UINT32 background = 0xFFFFFF, surface = 0xFFFFFF;
 constexpr UINT32 text = 0x1D1D1F, secondary = 0x6E6E73, tertiary = 0x86868B;
 constexpr UINT32 border = 0xE5E5EA, separator = 0xEEEEF1, track = 0xEDEDF1;
@@ -31,8 +31,31 @@ struct PaintCache {
         brush.Reset();
     }
 };
-inline std::wstring timeText(Millis value) {
-    return formatDuration(value);
+inline std::wstring durationLabel(Millis value) {
+    value = std::max<Millis>(0, value);
+    const auto minutes = value / 60000, hours = minutes / 60;
+    if (value > 0 && value < 1000)
+        return formatDuration(value);
+    if (hours)
+        return std::to_wstring(hours) + L" 小时" +
+            (minutes % 60 ? L" " + std::to_wstring(minutes % 60) + L" 分钟" : L"");
+    if (minutes)
+        return std::to_wstring(minutes) + L" 分钟";
+    return std::to_wstring(value / 1000) + L" 秒";
+}
+inline std::wstring networkStatusText(const NetworkStatus &status) {
+    if (!status.message.empty())
+        return status.message;
+    switch (status.phase) {
+    case NetworkPhase::Off: return L"未开启";
+    case NetworkPhase::Authorizing: return L"等待 Windows 授权…";
+    case NetworkPhase::Starting: return L"正在开启…";
+    case NetworkPhase::Recording: return L"已开启";
+    case NetworkPhase::Suspended: return L"已暂停";
+    case NetworkPhase::Authorization: return L"需要 Windows 授权";
+    case NetworkPhase::Unavailable: return L"暂不可用";
+    }
+    return {};
 }
 inline D2D1_COLOR_F color(UINT32 rgb, float alpha = 1) {
     return D2D1::ColorF(rgb, alpha);
@@ -159,28 +182,21 @@ struct Canvas {
         rt->DrawTextW(value.c_str(), static_cast<UINT32>(value.size()), format, r, brush.Get(),
                       D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
-    void duration(Millis value, D2D1_RECT_F rect) {
+    void largeNumber(const std::wstring &text, D2D1_RECT_F rect,
+                     DWRITE_TEXT_ALIGNMENT alignment = DWRITE_TEXT_ALIGNMENT_CENTER) {
         auto format = font(metrics::title);
         if (!format)
             return;
-        value = std::max<Millis>(0, value);
-        auto minutes = value / 60000, hours = minutes / 60;
-        std::wstring text =
-            value > 0 && value < 1000 ? formatDuration(value)
-            : hours ? std::to_wstring(hours) + L" 小时" +
-                          (minutes % 60 ? L" " + std::to_wstring(minutes % 60) + L" 分钟" : L"")
-            : minutes ? std::to_wstring(minutes) + L" 分钟"
-                      : std::to_wstring(value / 1000) + L" 秒";
         ComPtr<IDWriteTextLayout> layout;
         if (!check(fonts->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), format,
                                            rect.right - rect.left, rect.bottom - rect.top,
                                            &layout)))
             return;
         layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        layout->SetTextAlignment(alignment);
         layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         for (UINT32 i = 0; i < text.size(); ++i)
-            if (text[i] >= L'0' && text[i] <= L'9') {
+            if ((text[i] >= L'0' && text[i] <= L'9') || text[i] == L'.') {
                 layout->SetFontSize(static_cast<float>(metrics::display), {i, 1});
                 layout->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, {i, 1});
             }

@@ -1,0 +1,1 @@
+file(WRITE "${OUTPUT}" "178 RCDATA \"${COLLECTOR}\"\n")

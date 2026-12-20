@@ -6,6 +6,24 @@
 #include <windows.h>
 
 namespace tt {
+std::wstring formatNetworkBytes(int64_t bytes) {
+    constexpr const wchar_t *units[]{L"B", L"KB", L"MB", L"GB", L"TB", L"PB", L"EB"};
+    size_t unit{};
+    double value = static_cast<double>(bytes);
+    while (value >= 1000 && unit + 1 < std::size(units)) {
+        value /= 1000;
+        ++unit;
+    }
+    wchar_t number[24]{};
+    swprintf_s(number, unit && value < 10 ? L"%.1f" : L"%.0f", value);
+    return std::wstring(number) + L" " + units[unit];
+}
+
+std::wstring formatNetworkThreshold(int64_t bytes) {
+    return bytes % networkGB == 0 ? std::to_wstring(bytes / networkGB) + L" GB"
+                                  : std::to_wstring(bytes / networkMB) + L" MB";
+}
+
 void Timeline::observe(const Observation &n) {
     if (initialized_ && n.tick < previous_.tick)
         return;

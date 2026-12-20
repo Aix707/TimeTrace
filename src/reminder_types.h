@@ -4,7 +4,7 @@
 #include <string>
 
 namespace tt {
-enum class ReminderKind : int { Device = 0, App = 1 };
+enum class ReminderKind : int { Device = 0, App = 1, Network = 2 };
 struct ReminderRule {
     int64_t id{};
     ReminderKind kind{ReminderKind::App};

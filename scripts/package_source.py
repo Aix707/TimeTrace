@@ -12,6 +12,8 @@ for name in ('CMakeLists.txt','README.md','LICENSE.txt','.clang-format','.gitign
  if p.is_file():files.append(p)
 for name in ('README.md','ARCHITECTURE.md','DESIGN.md',f'RELEASE-{version}.md','TEST-REPORT.md','overview.png','week.png','detail.png','reminders.png','settings.png','ui-reference.png','ui-comparison.png','native-overview.png'):
  files.append(root/'docs'/name)
+report=root/'docs'/f'TEST-REPORT-{version}.md'
+if report.is_file():files.append(report)
 files.extend(p for p in (root/'docs'/'verification').glob(tag+'*') if p.is_file())
 with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED,compresslevel=9) as archive:
  for p in sorted(set(files)):archive.write(p,p.relative_to(root))

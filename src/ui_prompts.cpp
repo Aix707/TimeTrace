@@ -137,6 +137,36 @@ void populateMergeList(HWND dialog, Prompt &p) {
     SetWindowTextW(p.detail, ListView_GetItemCount(p.list) ? L"" : L"未找到匹配记录");
     updateMergeSelection(dialog, p);
 }
+constexpr int reminderTypeId = 105, removeReminderId = 109;
+
+const std::vector<AppInfo> &promptChoices(const Prompt &p) {
+    return p.kind == Prompt::AddReminder && p.network ? p.trafficChoices : p.choices;
+}
+void populateAppChoices(Prompt &p) {
+    SendMessageW(p.combo, CB_RESETCONTENT, 0, 0);
+    for (const auto &app : promptChoices(p))
+        SendMessageW(p.combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(app.name.c_str()));
+}
+void updateReminderType(HWND dialog, Prompt &p) {
+    const auto selected = SendMessageW(p.combo, CB_GETCURSEL, 0, 0);
+    const auto &previous = promptChoices(p);
+    const auto id = selected != CB_ERR && static_cast<size_t>(selected) < previous.size()
+        ? previous[static_cast<size_t>(selected)].id : std::string{};
+    p.network = SendMessageW(p.type, CB_GETCURSEL, 0, 0) == 1;
+    populateAppChoices(p);
+    const auto &choices = promptChoices(p);
+    const auto found = std::ranges::find(choices, id, &AppInfo::id);
+    if (found != choices.end())
+        SendMessageW(p.combo, CB_SETCURSEL, found - choices.begin(), 0);
+    EnableWindow(p.combo, !choices.empty());
+    EnableWindow(GetDlgItem(dialog, IDOK), found != choices.end());
+    SetWindowTextW(p.thresholdLabel, p.network ? L"每日流量阈值" : L"每日时长（分钟）");
+    SetWindowTextW(p.edit, p.network ? L"1" : L"60");
+    SendMessageW(p.edit, EM_SETLIMITTEXT, p.network ? 13 : 4, 0);
+    SetWindowPos(p.edit, nullptr, 0, 0, MulDiv(p.network ? 230 : 332, p.dpi, 96),
+                 MulDiv(metrics::control, p.dpi, 96), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(p.unit, p.network ? SW_SHOW : SW_HIDE);
+}
 LRESULT CALLBACK promptProc(HWND h, UINT message, WPARAM w, LPARAM l) {
     auto p = reinterpret_cast<Prompt *>(GetWindowLongPtrW(h, GWLP_USERDATA));
     if (message == WM_NCCREATE) {
@@ -253,19 +283,25 @@ LRESULT CALLBACK promptProc(HWND h, UINT message, WPARAM w, LPARAM l) {
             populateMergeList(h, *p);
             return 0;
         }
-        control(L"STATIC",
-                (p->kind == Prompt::AddReminder || p->kind == Prompt::MoveMember)
-                    ? L"选择应用"
-                    : p->appName.c_str(),
-                SS_ENDELLIPSIS, 24, 18, 332, 26);
-        const bool choice = p->kind == Prompt::AddReminder || p->kind == Prompt::MoveMember;
+        const bool add = p->kind == Prompt::AddReminder;
+        const bool choice = add || p->kind == Prompt::MoveMember;
+        const int offset = add ? 76 : 0;
+        if (add) {
+            control(L"STATIC", L"提醒类型", 0, 24, 18, 332, 26);
+            p->type = control(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST, 24, 50, 332, 120,
+                              reminderTypeId);
+            SendMessageW(p->type, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"用时"));
+            SendMessageW(p->type, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"流量"));
+            SendMessageW(p->type, CB_SETCURSEL, p->network ? 1 : 0, 0);
+            SendMessageW(p->type, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), s(metrics::control - 6));
+        }
+        control(L"STATIC", choice ? L"选择应用" : p->appName.c_str(), SS_ENDELLIPSIS,
+                24, 18 + offset, 332, 26);
         if (choice) {
-            p->combo = control(L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, 24, 50,
-                               332, 240, 101);
-            for (const auto &app : p->choices) {
-                auto label = app.name;
-                SendMessageW(p->combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
-            }
+            p->combo = control(L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, 24,
+                               50 + offset, 332, 240, 101);
+            if (!add)
+                populateAppChoices(*p);
             SendMessageW(p->combo, CB_SETMINVISIBLE, 8, 0);
             SendMessageW(p->combo, CB_SETDROPPEDWIDTH, s(540), 0);
             SendMessageW(p->combo, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1),
@@ -273,28 +309,42 @@ LRESULT CALLBACK promptProc(HWND h, UINT message, WPARAM w, LPARAM l) {
             SendMessageW(p->combo, CB_SETITEMHEIGHT, 0, s(metrics::body + 12));
         }
         {
-            auto caption = (p->kind == Prompt::Rename || p->kind == Prompt::MoveMember)
+            auto caption = p->network ? L"每日流量阈值"
+                           : (p->kind == Prompt::Rename || p->kind == Prompt::MoveMember)
                                ? L"应用名称"
                            : p->device ? L"连续时长（分钟）"
                                        : L"每日时长（分钟）";
-            int top = choice ? 94 : 54;
-            control(L"STATIC", caption, 0, 24, top, 332, 26);
+            int top = (choice ? 94 : 54) + offset;
+            p->thresholdLabel = control(L"STATIC", caption, 0, 24, top, 332, 26);
             bool naming = p->kind == Prompt::Rename || p->kind == Prompt::MoveMember;
-            auto initial = naming ? p->appName : std::to_wstring(p->minutes);
+            const bool gb = (p->network || add) && p->bytes % networkGB == 0;
+            auto initial = naming ? p->appName
+                : std::to_wstring(p->network ? p->bytes / (gb ? networkGB : networkMB) : p->minutes);
             p->edit = control(L"EDIT", initial.c_str(),
                               WS_TABSTOP | ES_AUTOHSCROLL | (naming ? 0 : ES_NUMBER), 24, top + 33,
-                              332, metrics::control, 100, WS_EX_CLIENTEDGE);
-            SendMessageW(p->edit, EM_SETLIMITTEXT, naming ? 40 : 4, 0);
+                              p->network ? 230 : 332, metrics::control, 100, WS_EX_CLIENTEDGE);
+            SendMessageW(p->edit, EM_SETLIMITTEXT, naming ? 40 : p->network ? 13 : 4, 0);
+            if (p->network || add) {
+                p->unit = control(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST, 266, top + 33,
+                                  metrics::compactWidth, 120, 104);
+                SendMessageW(p->unit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"MB"));
+                SendMessageW(p->unit, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"GB"));
+                SendMessageW(p->unit, CB_SETCURSEL, gb ? 1 : 0, 0);
+                SendMessageW(p->unit, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1),
+                             s(metrics::control - 6));
+            }
         }
-        int buttons = choice ? 194 : 150;
-        auto ok = control(L"BUTTON", L"保存", WS_TABSTOP | BS_DEFPUSHBUTTON, 104, buttons,
+        const int buttons = (choice ? 194 : 150) + offset;
+        if (p->canRemove)
+            control(L"BUTTON", L"删除", WS_TABSTOP, 24, buttons, 68, metrics::control, removeReminderId);
+        control(L"BUTTON", L"保存", WS_TABSTOP | BS_DEFPUSHBUTTON, 104, buttons,
                           metrics::actionWidth, metrics::control, IDOK);
         control(L"BUTTON", L"取消", WS_TABSTOP, 236, buttons, metrics::actionWidth,
                 metrics::control, IDCANCEL);
-        if (p->kind == Prompt::MoveMember) {
+        if (add)
+            updateReminderType(h, *p);
+        else if (choice)
             SendMessageW(p->combo, CB_SETCURSEL, 0, 0);
-        } else if (choice)
-            EnableWindow(ok, FALSE);
         else
             SendMessageW(p->edit, EM_SETSEL, 0, -1);
         return 0;
@@ -419,11 +469,21 @@ LRESULT CALLBACK promptProc(HWND h, UINT message, WPARAM w, LPARAM l) {
             populateMergeList(h, *p);
             return 0;
         }
+        if (p->kind == Prompt::AddReminder && LOWORD(w) == reminderTypeId &&
+            HIWORD(w) == CBN_SELCHANGE) {
+            updateReminderType(h, *p);
+            return 0;
+        }
+        if (p->canRemove && LOWORD(w) == removeReminderId) {
+            p->removed = p->accepted = true;
+            DestroyWindow(h);
+            return 0;
+        }
         if (p->kind == Prompt::MoveMember && HIWORD(w) == CBN_SELCHANGE) {
             auto index = SendMessageW(p->combo, CB_GETCURSEL, 0, 0);
             EnableWindow(p->edit, index == 0);
         }
-        if (HIWORD(w) == CBN_SELCHANGE && (LOWORD(w) == 100 || LOWORD(w) == 101)) {
+        if (HIWORD(w) == CBN_SELCHANGE && LOWORD(w) == 101) {
             EnableWindow(GetDlgItem(h, IDOK), SendMessageW(p->combo, CB_GETCURSEL, 0, 0) != CB_ERR);
             return 0;
         }
@@ -442,9 +502,10 @@ LRESULT CALLBACK promptProc(HWND h, UINT message, WPARAM w, LPARAM l) {
             }
             if (p->combo) {
                 auto index = SendMessageW(p->combo, CB_GETCURSEL, 0, 0);
-                if (index == CB_ERR || static_cast<size_t>(index) >= p->choices.size())
+                const auto &choices = promptChoices(*p);
+                if (index == CB_ERR || static_cast<size_t>(index) >= choices.size())
                     return 0;
-                p->target = p->choices[static_cast<size_t>(index)].id;
+                p->target = choices[static_cast<size_t>(index)].id;
             }
             if (p->kind != Prompt::Merge) {
                 wchar_t value[80]{};
@@ -456,6 +517,17 @@ LRESULT CALLBACK promptProc(HWND h, UINT message, WPARAM w, LPARAM l) {
                         MessageBoxW(h, L"名称不能为空。", L"重命名", MB_ICONINFORMATION);
                         return 0;
                     }
+                } else if (p->network) {
+                    const auto unit = SendMessageW(p->unit, CB_GETCURSEL, 0, 0) == 1
+                        ? networkGB : networkMB;
+                    const auto count = wcsspn(value, L"0123456789");
+                    const auto amount = wcstoll(value, nullptr, 10);
+                    if (!count || value[count] || amount < 1 ||
+                        amount > std::numeric_limits<int64_t>::max() / unit) {
+                        MessageBoxW(h, L"请输入有效的正整数流量。", L"流量提醒", MB_ICONINFORMATION);
+                        return 0;
+                    }
+                    p->bytes = amount * unit;
                 } else {
                     wchar_t *end{};
                     p->result = static_cast<int>(wcstol(value, &end, 10));
@@ -515,9 +587,9 @@ LRESULT CALLBACK promptProc(HWND h, UINT message, WPARAM w, LPARAM l) {
 }
 } // namespace
 bool showPrompt(HWND owner, Prompt &p) {
-    p.accepted = false;
+    p.accepted = p.removed = false;
     p.target.clear();
-    p.edit = p.combo = p.list = nullptr;
+    p.edit = p.combo = p.unit = p.type = p.thresholdLabel = p.list = nullptr;
     WNDCLASSW wc{};
     wc.lpfnWndProc = promptProc;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -533,8 +605,9 @@ bool showPrompt(HWND owner, Prompt &p) {
     RECT r{};
     GetWindowRect(owner, &r);
     auto dpi = GetDpiForWindow(owner);
-    bool tall = p.kind == Prompt::AddReminder || p.kind == Prompt::MoveMember;
-    int width = MulDiv(396, dpi, 96), height = MulDiv(tall ? 286 : 242, dpi, 96);
+    int width = MulDiv(396, dpi, 96);
+    int height = MulDiv(p.kind == Prompt::AddReminder ? 362 : p.kind == Prompt::MoveMember ? 286 : 242,
+                        dpi, 96);
     if (p.kind == Prompt::Merge || p.kind == Prompt::GroupMembers) {
         RECT client{0, 0, MulDiv(640, dpi, 96),
                     MulDiv(p.kind == Prompt::Merge ? 520 : sourceDialogHeight, dpi, 96)};
@@ -542,13 +615,17 @@ bool showPrompt(HWND owner, Prompt &p) {
         width = client.right - client.left;
         height = client.bottom - client.top;
     }
-    const wchar_t *title = p.kind == Prompt::Reminder       ? (p.device ? L"休息提醒" : L"应用提醒")
+    std::wstring title = p.kind == Prompt::AddReminder   ? L"添加应用提醒"
+                           : p.network                     ? L"流量提醒"
+                           : p.kind == Prompt::Reminder     ? (p.device ? L"休息提醒" : L"应用提醒")
                            : p.kind == Prompt::Rename       ? L"重命名"
                            : p.kind == Prompt::Merge        ? L"合并记录"
                            : p.kind == Prompt::GroupMembers ? L"应用来源"
                            : p.kind == Prompt::MoveMember   ? L"更改归属"
                                                             : L"添加应用提醒";
-    auto dialog = CreateWindowExW(WS_EX_DLGMODALFRAME, wc.lpszClassName, title,
+    if (!p.reminderStatus.empty())
+        title += L" · " + p.reminderStatus;
+    auto dialog = CreateWindowExW(WS_EX_DLGMODALFRAME, wc.lpszClassName, title.c_str(),
                                   WS_CAPTION | WS_SYSMENU |
                                       (p.kind == Prompt::GroupMembers ? WS_CLIPCHILDREN : 0),
                                   (r.left + r.right - width) / 2, (r.top + r.bottom - height) / 2,

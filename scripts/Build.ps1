@@ -17,6 +17,8 @@ if ($LASTEXITCODE) { throw 'Tests failed.' }
 if ($LASTEXITCODE) { throw 'Integration tests failed.' }
 & "$taskRoot\build\Release\service_tests.exe" | Tee-Object -FilePath "$taskRoot\test-output\$taskTag-service-tests.log"
 if ($LASTEXITCODE) { throw 'Service queue tests failed.' }
+& "$taskRoot\build\Release\network_tests.exe" | Tee-Object -FilePath "$taskRoot\test-output\$taskTag-network-tests.log"
+if ($LASTEXITCODE) { throw 'Network accounting tests failed.' }
 & "$taskRoot\build\Release\identity_tests.exe" | Tee-Object -FilePath "$taskRoot\test-output\$taskTag-identity-tests.log"
 if ($LASTEXITCODE) { throw 'Application identity tests failed.' }
 & "$taskRoot\build\Release\ui_tests.exe" | Tee-Object -FilePath "$taskRoot\test-output\$taskTag-ui-tests.log"

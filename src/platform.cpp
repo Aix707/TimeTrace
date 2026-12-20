@@ -26,7 +26,7 @@ std::filesystem::path dataPath() {
     CoTaskMemFree(path);
     return result;
 }
-Sample captureSample(bool paused, bool locked, bool sleeping, Millis eventTick, HWND eventWindow) {
+Sample captureSample(bool locked, bool sleeping, Millis eventTick, HWND eventWindow) {
     Sample s;
     s.tick = static_cast<Millis>(GetTickCount64());
     s.utc = utcNow();
@@ -49,7 +49,6 @@ Sample captureSample(bool paused, bool locked, bool sleeping, Millis eventTick, 
             s.pid = 0;
         }
     }
-    s.paused = paused;
     s.locked = locked;
     s.sleeping = sleeping;
     return s;
@@ -154,6 +153,17 @@ struct AppResolver::Impl {
   public:
     ResolvedApp identify(const AppInfo &source) {
         return catalog_.identify(source, {metadata(source.path), {}, false});
+    }
+    ResolvedApp identifyNetwork(const std::wstring &path, const std::wstring &appId) {
+        if (path.empty() && appId.empty())
+            return {};
+        auto info = metadata(path);
+        auto name = path.empty() ? appId : executableDisplayName(info, path);
+        auto id = appId.empty() ? "exe:" + utf8(identityPath(path)) : "aumid:" + utf8(appId);
+        if (id == "exe:" || name.empty())
+            return {};
+        return catalog_.identify({std::move(id), std::move(name), path},
+                                 {std::move(info), appId, !appId.empty()});
     }
     std::vector<MergeCandidate> mergeCandidates(const std::vector<AppInfo> &catalog,
                                                 const std::string &current) const {
@@ -283,6 +293,9 @@ ResolvedApp AppResolver::resolve(HWND window, DWORD pid) {
 }
 ResolvedApp AppResolver::identify(const AppInfo &app) {
     return impl_->identify(app);
+}
+ResolvedApp AppResolver::identifyNetwork(const std::wstring &path, const std::wstring &appId) {
+    return impl_->identifyNetwork(path, appId);
 }
 std::vector<MergeCandidate> AppResolver::mergeCandidates(const std::vector<AppInfo> &catalog,
                                                          const std::string &current) {

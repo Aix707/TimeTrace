@@ -20,6 +20,12 @@ using ui::Prompt;
 using ui::showPrompt;
 namespace theme = ui::theme;
 namespace size = ui::metrics;
+constexpr int usagePage = static_cast<int>(ViewPage::Usage), remindersPage = static_cast<int>(ViewPage::Reminders),
+              settingsPage = static_cast<int>(ViewPage::Settings), detailPage = static_cast<int>(ViewPage::Detail),
+              networkPage = static_cast<int>(ViewPage::Network);
+constexpr int firstNavigation = 100;
+constexpr int navigation[]{usagePage, networkPage, remindersPage, settingsPage};
+constexpr int navigationCount = static_cast<int>(std::size(navigation));
 } // namespace
 Ui::Ui(Service *service, HWND host, std::filesystem::path directory)
     : service_(service), host_(host), directory_(std::move(directory)), day_(localDay(utcNow())) {
@@ -38,12 +44,15 @@ void Ui::factories() {
         DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                             reinterpret_cast<IUnknown **>(textFactory_.GetAddressOf()));
 }
-void Ui::show(bool reminders) {
-    if (reminders && page_ != 1) {
+void Ui::show(ReminderSection section) {
+    if (section != ReminderSection::None) {
+        reminderSection_ = section;
         pendingMerge_.clear();
         pendingMembers_.clear();
-        page_ = 1;
-        scroll_ = 0;
+        page_ = remindersPage;
+        scroll_ = bodyScroll_ = 0;
+        pendingReminderChoices_ = false;
+        focus_ = -1;
     }
     if (window_) {
         ShowWindow(window_, SW_RESTORE);
@@ -96,8 +105,8 @@ void Ui::update(Snapshot s) {
         return;
     if (s.request)
         serviceError_.clear();
-    snapshot_ = std::move(s);
-    if (page_ == 3 && !snapshot_.selected.app.id.empty())
+    setSnapshot(std::move(s));
+    if (page_ == detailPage && !snapshot_.selected.app.id.empty())
         selected_ = snapshot_.selected.app.id;
     std::string readyMerge;
     if (!pendingMerge_.empty() && snapshot_.mergeFor == pendingMerge_)
@@ -106,6 +115,9 @@ void Ui::update(Snapshot s) {
     if (!pendingMembers_.empty() && snapshot_.memberIcons &&
         snapshot_.selected.app.id == pendingMembers_)
         readyMembers = std::exchange(pendingMembers_, {});
+    const bool choicesReady = pendingReminderChoices_ && snapshot_.network.reminderChoicesLoaded;
+    if (choicesReady || !snapshot_.error.empty())
+        pendingReminderChoices_ = false;
     std::erase_if(paintCache_.icons, [](const auto &item) { return item.first.use_count() == 1; });
     refreshVisibleIcons();
     if (visible())
@@ -114,45 +126,70 @@ void Ui::update(Snapshot s) {
         promptApp(readyMerge, true);
     if (!readyMembers.empty())
         promptMembers(readyMembers);
+    if (choicesReady && page_ == remindersPage)
+        addAppReminder();
 }
 int Ui::listCapacity(float height) const {
-    if (page_ == 3)
+    if (page_ == detailPage)
         return 1;
-    if (page_ == 2)
+    if (page_ == settingsPage)
         return 0;
-    auto capacity =
-        page_ == 1
-            ? (height - size::reminderListTop - size::listFooter) / size::reminderRow
-            : (height - size::overviewBottom - height * .60f - size::overviewListGap) / size::row;
-    return std::clamp(static_cast<int>(capacity), 1, 64);
+    const auto rows = page_ == remindersPage
+        ? (height - size::preferenceTop) / size::preferenceRow
+        : (height - rankingTop(height) - size::rankingGap - size::rankingBottom) / size::row;
+    return std::clamp(static_cast<int>(rows), 1, 64);
+}
+float Ui::rankingTop(float height) const {
+    return page_ == networkPage ? std::max<float>(size::networkRankMin, size::networkSummary(height) + 161)
+                                : height * .60f;
+}
+int Ui::rankingCount() const {
+    if (page_ == networkPage)
+        return snapshot_.page == ViewPage::Network && snapshot_.day == day_ && snapshot_.weekly == weekly_
+            ? static_cast<int>(snapshot_.network.apps.size()) : 0;
+    return static_cast<int>(std::ranges::count_if(snapshot_.apps, [](const auto &row) {
+        return row.used > 0;
+    }));
 }
 std::vector<std::string> Ui::visibleIconApps() const {
     std::vector<std::string> apps;
     if (!window_)
         return apps;
-    if (page_ == 3) {
+    if (page_ == detailPage) {
         if (!selected_.empty())
             apps.push_back(selected_);
         return apps;
     }
-    if (page_ == 2 || (page_ == 0 && (snapshot_.day != day_ || snapshot_.weekly != weekly_)))
+    if (page_ == settingsPage || ((page_ == usagePage || page_ == networkPage) &&
+                       (snapshot_.day != day_ || snapshot_.weekly != weekly_)))
         return apps;
     RECT client{};
     GetClientRect(window_, &client);
-    auto capacity = listCapacity(client.bottom * 96.0f / GetDpiForWindow(window_));
-    if (page_ == 1) {
-        for (const auto &view : snapshot_.reminders)
-            if (view.rule.kind == ReminderKind::App)
-                apps.push_back(view.rule.app);
+    const auto height = client.bottom * 96.0f / GetDpiForWindow(window_);
+    const auto capacity = listCapacity(height);
+    if (page_ == remindersPage) {
+        const float top = static_cast<float>(size::preferenceTop + bodyScroll_);
+        const float bottom = height - size::rankingBottom + bodyScroll_;
+        float y = size::firstAppReminderRow;
+        for (const auto &row : reminderRows_) {
+            if (y < bottom && y + size::preferenceRow > top)
+                apps.push_back(appReminder(row).id());
+            y += size::preferenceRow;
+        }
+    } else if (page_ == networkPage) {
+        for (const auto &row : snapshot_.network.apps)
+            apps.push_back(row.app.id);
     } else {
         for (const auto &row : snapshot_.apps)
             if (row.used > 0)
                 apps.push_back(row.app.id);
     }
-    auto offset = std::clamp(scroll_, 0, std::max(0, static_cast<int>(apps.size()) - capacity));
-    apps.erase(apps.begin(), apps.begin() + offset);
-    if (apps.size() > static_cast<size_t>(capacity))
-        apps.resize(capacity);
+    if (page_ != remindersPage) {
+        auto offset = std::clamp(scroll_, 0, std::max(0, static_cast<int>(apps.size()) - capacity));
+        apps.erase(apps.begin(), apps.begin() + offset);
+        if (apps.size() > static_cast<size_t>(capacity))
+            apps.resize(capacity);
+    }
     std::sort(apps.begin(), apps.end());
     apps.erase(std::unique(apps.begin(), apps.end()), apps.end());
     return apps;
@@ -168,7 +205,7 @@ void Ui::refreshVisibleIcons() {
         request();
 }
 void Ui::request() {
-    if (!service_ || !window_)
+    if (!service_ || !visible())
         return;
     if (followToday_)
         day_ = localDay(utcNow());
@@ -177,9 +214,11 @@ void Ui::request() {
     c.request = ++request_;
     c.day = day_;
     c.weekly = weekly_;
+    c.page = static_cast<ViewPage>(page_);
+    c.reminderChoices = page_ == remindersPage && pendingReminderChoices_;
     c.mergeFor = pendingMerge_;
     c.memberIcons = !pendingMembers_.empty();
-    if (page_ == 3)
+    if (page_ == detailPage)
         c.app = selected_;
     RECT client{};
     GetClientRect(window_, &client);
@@ -234,6 +273,9 @@ int Ui::hitAt(float x, float y) const {
     return -1;
 }
 bool Ui::hovered(D2D1_RECT_F rect) const {
+    if (bodyDrawing_ && (pointer_.y - bodyScroll_ < bodyViewport_.top ||
+                         pointer_.y - bodyScroll_ >= bodyViewport_.bottom))
+        return false;
     return pointer_.x >= rect.left && pointer_.x <= rect.right && pointer_.y >= rect.top &&
            pointer_.y <= rect.bottom;
 }
@@ -274,7 +316,13 @@ void Ui::segments(Canvas &c, D2D1_RECT_F r, const std::vector<std::wstring> &lab
 }
 void Ui::linkButton(Canvas &c, D2D1_RECT_F r, const std::wstring &label, int action,
                     std::string app, bool danger, bool disclosure) {
-    if (hovered(r))
+    auto labelRect = linkControl(c, r, action, std::move(app), danger, disclosure);
+    c.text(label, labelRect, size::body, danger ? theme::red : theme::blue, 400,
+           DWRITE_TEXT_ALIGNMENT_CENTER);
+}
+D2D1_RECT_F Ui::linkControl(Canvas &c, D2D1_RECT_F r, int action, std::string app,
+                           bool danger, bool disclosure) {
+    if (action && hovered(r))
         c.fill(r, danger ? theme::redTint : theme::hover, size::radius);
     auto labelRect = r;
     if (disclosure) {
@@ -282,42 +330,123 @@ void Ui::linkButton(Canvas &c, D2D1_RECT_F r, const std::wstring &label, int act
         c.symbol(L'\xE76C', {r.right - 20, r.top, r.right - 4, r.bottom}, size::body,
                  theme::tertiary);
     }
-    c.text(label, labelRect, size::body, danger ? theme::red : theme::blue, 400,
-           DWRITE_TEXT_ALIGNMENT_CENTER);
-    hits_.push_back({r, action, std::move(app)});
+    if (action)
+        hits_.push_back({r, action, std::move(app)});
+    return labelRect;
 }
 void Ui::toggle(Canvas &c, D2D1_RECT_F r, bool enabled, int action) {
     c.fill(r, enabled ? theme::green : 0xD1D1D6, 12);
     c.circle(enabled ? r.right - 12 : r.left + 12, (r.top + r.bottom) / 2, 9, theme::surface);
-    hits_.push_back({{r.left - 12, r.top - 6, r.right + 8, r.bottom + 6}, action, {}});
+    if (action)
+        hits_.push_back({{r.left - 12, r.top - 6, r.right + 8, r.bottom + 6}, action, {}});
 }
 void Ui::applicationIcon(Canvas &c, const std::shared_ptr<void> &icon, D2D1_RECT_F r) {
     if (c.icon(icon, r))
         return;
     c.symbol(L'\xE8A5', r, size::title, theme::tertiary);
 }
-void Ui::drawSettings(Canvas &c, float x, float right) {
-    c.text(L"设置", {x, 102, right, 138}, size::title, theme::text, 600);
-    c.text(wide("TimeTrace " TIMETRACE_VERSION), {right - 180, 102, right, 138}, size::body,
-           theme::tertiary, 400, DWRITE_TEXT_ALIGNMENT_TRAILING);
-    c.text(L"常规", {x, 164, right, 196}, size::title, theme::text, 600);
-    c.card({x, 208, right, 208 + 2 * size::preferenceRow});
-    c.rowText(L"登录时启动", {}, x + size::inset, 208, right - 180);
-    toggle(c, {right - 68, 236, right - 24, 260}, autoStartEnabled(), 203);
-    c.line(x + size::inset, 288, right - size::inset, 288, theme::separator);
-    c.rowText(L"时间统计", snapshot_.paused ? L"已暂停" : L"关闭窗口后继续统计", x + size::inset,
-              288, right - 180);
-    button(c, ui::controlRect(right - size::inset, 310),
-           snapshot_.paused ? L"恢复统计" : L"暂停统计", 204, {}, snapshot_.paused);
-    c.text(L"数据与隐私", {x, 400, right, 432}, size::title, theme::text, 600);
-    c.card({x, 444, right, 444 + 2 * size::preferenceRow});
-    c.rowText(L"使用记录", {}, x + size::inset, 444, right - 180);
-    button(c, ui::controlRect(right - size::inset, 466), L"打开文件夹", 205);
-    c.line(x + size::inset, 524, right - size::inset, 524, theme::separator);
-    c.rowText(L"历史记录", L"保留提醒、名称和分组", x + size::inset, 524, right - 180);
-    linkButton(c, ui::controlRect(right - size::inset, 546), L"清除历史…", 206, {}, true);
-    c.text(L"仅存本机，不采集标题、网址、输入内容或截图。", {x + 4, 616, right, 644}, size::body,
-           theme::secondary);
+float Ui::preferenceSection(Canvas &c, float x, float right, float top, const wchar_t *title,
+                            int rows, int header) {
+    c.text(title, {x, top, right, top + size::control}, size::title, theme::text, 600);
+    const float card = top + size::sectionHeader;
+    const float firstRow = card + header;
+    c.card({x, card, right, firstRow + rows * size::preferenceRow});
+    for (int i = header ? 0 : 1; i < rows; ++i) {
+        const float y = firstRow + i * size::preferenceRow;
+        c.line(x + size::inset, y, right - size::inset, y, theme::separator);
+    }
+    return firstRow;
+}
+void Ui::beginBody(Canvas &c, D2D1_RECT_F viewport, float contentBottom) {
+    bodyDrawing_ = true;
+    bodyViewport_ = viewport;
+    bodyScrollMax_ = static_cast<int>(std::max(0.0f, std::ceil(contentBottom - viewport.bottom)));
+    bodyScroll_ = std::clamp(bodyScroll_, 0, bodyScrollMax_);
+    c.rt->PushAxisAlignedClip(viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    c.rt->SetTransform(D2D1::Matrix3x2F::Translation(0, -static_cast<float>(bodyScroll_)));
+    pointer_.y += bodyScroll_;
+}
+void Ui::endBody(Canvas &c, size_t firstHit) {
+    bodyDrawing_ = false;
+    pointer_.y -= bodyScroll_;
+    c.rt->SetTransform(D2D1::Matrix3x2F::Identity());
+    c.rt->PopAxisAlignedClip();
+    for (auto i = firstHit; i < hits_.size(); ++i) {
+        auto &hit = hits_[i];
+        hit.contentTop = hit.rect.top;
+        hit.contentBottom = hit.rect.bottom;
+        hit.rect.top = std::max(hit.rect.top - bodyScroll_, bodyViewport_.top);
+        hit.rect.bottom = std::min(hit.rect.bottom - bodyScroll_, bodyViewport_.bottom);
+    }
+    if (bodyScrollMax_) {
+        if (bodyScroll_)
+            c.line(bodyViewport_.left + 1, bodyViewport_.top, bodyViewport_.right - 1,
+                   bodyViewport_.top, theme::separator);
+        const auto track = bodyViewport_.bottom - bodyViewport_.top;
+        const auto thumb = std::max(24.0f, track * track / (track + bodyScrollMax_));
+        const auto top = bodyViewport_.top + (track - thumb) * bodyScroll_ / bodyScrollMax_;
+        c.fill({bodyViewport_.right + 9, top, bodyViewport_.right + 13, top + thumb},
+               theme::border, 2);
+    }
+}
+void Ui::scrollBody(int delta) {
+    bodyScroll_ = std::clamp(bodyScroll_ + delta, 0, bodyScrollMax_);
+    hover_ = focus_ = -1;
+    refreshVisibleIcons();
+    if (window_)
+        InvalidateRect(window_, nullptr, FALSE);
+}
+void Ui::scrollRanking(int delta, float height) {
+    const int maximum = std::max(0, rankingCount() - listCapacity(height));
+    const int next = std::clamp(scroll_ + delta, 0, maximum);
+    if (next == scroll_)
+        return;
+    scroll_ = next;
+    hover_ = focus_ = -1;
+    refreshVisibleIcons();
+    if (window_)
+        InvalidateRect(window_, nullptr, FALSE);
+}
+void Ui::preferenceToggle(Canvas &c, float right, float top, bool enabled, int action) {
+    toggle(c, {right - 44, top + 28, right, top + 52}, enabled, action);
+}
+void Ui::drawSettings(Canvas &c, float x, float right, float height) {
+    constexpr float content = size::preferenceTop, statistics = size::settingsStatistics;
+    constexpr float privacy = statistics + size::sectionHeader + 2 * size::preferenceRow + size::sectionGap;
+    constexpr float bottom = privacy + size::sectionHeader + 3 * size::preferenceRow;
+    auto firstHit = hits_.size();
+    beginBody(c, {x - 1, content, right + 1, height - size::rankingBottom}, bottom);
+    const float left = x + size::inset, actions = right - size::inset;
+    auto row = preferenceSection(c, x, right, content, L"常规", 1);
+    c.text(wide("TimeTrace " TIMETRACE_VERSION), {right - 180, content, right, content + size::control},
+           size::body, theme::tertiary, 400, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    c.rowText(L"登录时启动", {}, left, row, actions - 60);
+    preferenceToggle(c, actions, row, autoStart_, 203);
+    row = preferenceSection(c, x, right, statistics, L"统计", 2);
+    c.rowText(L"用时统计", {}, left, row, actions - 60);
+    preferenceToggle(c, actions, row, snapshot_.usageEnabled, snapshot_.ready ? 204 : 0);
+    row += size::preferenceRow;
+    const auto &status = snapshot_.network.status;
+    const bool busy = status.phase == NetworkPhase::Authorizing || status.phase == NetworkPhase::Starting;
+    const bool retry = status.phase == NetworkPhase::Authorization || status.phase == NetworkPhase::Unavailable;
+    c.rowText(L"网络统计", busy || retry ? ui::networkStatusText(status) : std::wstring{},
+              left, row, actions - 220);
+    preferenceToggle(c, actions, row, status.enabled,
+                     !snapshot_.ready || busy ? 0 : status.enabled ? 221 : 220);
+    if (retry)
+        linkButton(c, ui::controlRect(actions - 62, row + 22),
+                   status.phase == NetworkPhase::Authorization ? L"重新授权" : L"重试", 220);
+    row = preferenceSection(c, x, right, privacy, L"数据与隐私", 3);
+    auto privacyRow = [&](const wchar_t *label, const wchar_t *operation, int action, bool danger) {
+        auto control = ui::controlRect(actions, row + size::centeredControl, size::valueWidth);
+        c.rowText(label, {}, left, row, control.left - size::gap);
+        button(c, control, operation, action, {}, false, danger);
+        row += size::preferenceRow;
+    };
+    privacyRow(L"本机记录", L"打开文件夹", 205, false);
+    privacyRow(L"用时记录", L"清除用时记录", 206, true);
+    privacyRow(L"流量记录", L"清除流量记录", 222, true);
+    endBody(c, firstHit);
 }
 HRESULT Ui::draw(ID2D1RenderTarget *rt, float width, float height) {
     Canvas c(rt, textFactory_.Get(), paintCache_);
@@ -339,8 +468,10 @@ HRESULT Ui::draw(ID2D1RenderTarget *rt, float width, float height) {
     c.icon(appIcon_, {28, 18, 60, 50});
     c.text(L"TimeTrace", {72, 16, 250, 52}, size::title, theme::text, 600,
            DWRITE_TEXT_ALIGNMENT_LEADING, 2);
-    segments(c, {width / 2 - 126, 16, width / 2 + 126, 52}, {L"概览", L"提醒", L"设置"},
-             page_ == 3 ? 0 : page_, 100);
+    const auto selectedPage = std::ranges::find(navigation, page_ == detailPage ? usagePage : page_);
+    segments(c, {width / 2 - 168, 16, width / 2 + 168, 52},
+             {L"用时", L"网络", L"提醒", L"设置"}, static_cast<int>(selectedPage - navigation),
+             firstNavigation);
     const wchar_t symbols[] = {L'\xE921', window_ && IsZoomed(window_) ? L'\xE923' : L'\xE922',
                                L'\xE8BB'};
     for (int i = 0; i < 3; ++i) {
@@ -357,14 +488,16 @@ HRESULT Ui::draw(ID2D1RenderTarget *rt, float width, float height) {
         c.fill({pad, 65, width - pad, 91}, theme::redTint, 6);
         c.text(error, {pad + 8, 65, width - pad - 8, 91}, size::body, theme::red);
     }
-    if (page_ == 1 || page_ == 2) {
-        x = std::max(pad, (width - size::contentWidth) / 2);
-        right = width - x;
-        if (page_ == 1)
+    x = std::max(pad, (width - size::contentWidth) / 2);
+    right = width - x;
+    if (page_ == remindersPage || page_ == settingsPage || page_ == networkPage) {
+        if (page_ == remindersPage) {
             drawReminders(c, x, right, height);
+        } else if (page_ == settingsPage)
+            drawSettings(c, x, right, height);
         else
-            drawSettings(c, x, right);
-    } else if (page_ == 3)
+            drawNetwork(c, x, right, height);
+    } else if (page_ == detailPage)
         drawDetail(c, x, right, height);
     else
         drawOverview(c, x, right, height);
@@ -382,41 +515,6 @@ HRESULT Ui::draw(ID2D1RenderTarget *rt, float width, float height) {
             c.outline(rect, theme::blue, 6, 2);
     }
     return c.status;
-}
-void Ui::promptReminder(const std::string &app, bool device, bool chooseApp) {
-    Prompt p;
-    p.kind = chooseApp ? Prompt::AddReminder : Prompt::Reminder;
-    p.device = device;
-    const auto *view = reminder(device ? std::string{} : app);
-    const bool enabled = !device || !view || view->rule.enabled;
-    if (view)
-        p.minutes = static_cast<int>(view->rule.threshold / 60000);
-    if (device)
-        p.appName = L"休息提醒";
-    else if (view)
-        p.appName = view->name;
-    else
-        for (const auto &candidate : snapshot_.catalog)
-            if (candidate.id == app)
-                p.appName = candidate.name;
-    if (chooseApp) {
-        for (const auto &candidate : snapshot_.catalog)
-            if (candidate.id != "app:unidentified" && !reminder(candidate.id))
-                p.choices.push_back(candidate);
-        if (p.choices.empty()) {
-            MessageBoxW(window_, L"暂无可添加的应用。", L"应用提醒", MB_ICONINFORMATION);
-            return;
-        }
-    }
-    if (!showPrompt(window_, p) || !service_)
-        return;
-    Command command;
-    command.kind = Command::SetReminder;
-    command.app = chooseApp ? p.target : device ? std::string{} : app;
-    command.value = static_cast<Millis>(p.result) * 60000;
-    command.enabled = enabled;
-    service_->send(std::move(command));
-    request();
 }
 void Ui::promptApp(const std::string &app, bool merge) {
     if (merge && snapshot_.mergeFor != app) {
@@ -537,9 +635,15 @@ void Ui::act(Hit h) {
         pendingMerge_.clear();
     if (h.action != 217)
         pendingMembers_.clear();
-    if (h.action >= 100 && h.action <= 102) {
-        page_ = h.action - 100;
+    if ((h.action >= firstNavigation && h.action < firstNavigation + navigationCount) ||
+        h.action == 223) {
+        page_ = h.action == 223 ? settingsPage : navigation[h.action - firstNavigation];
+        if (page_ == settingsPage)
+            autoStart_ = autoStartEnabled();
         scroll_ = 0;
+        bodyScroll_ = h.action == 223 ? size::settingsStatistics - size::preferenceTop : 0;
+        pendingReminderChoices_ = false;
+        reminderSection_ = ReminderSection::None;
         selected_.clear();
         request();
     } else if (h.action >= 900 && h.action <= 902) {
@@ -552,25 +656,30 @@ void Ui::act(Hit h) {
                 PostMessageW(window_, WM_CLOSE, 0, 0);
         }
     } else if (h.action == 203) {
-        if (!setAutoStart(!autoStartEnabled()))
+        const bool saved = setAutoStart(!autoStartEnabled());
+        autoStart_ = autoStartEnabled();
+        if (!saved)
             MessageBoxW(window_, L"无法修改开机启动设置。", L"TimeTrace", MB_ICONWARNING);
     } else if (h.action == 204) {
-        PostMessageW(host_, WM_COMMAND, 2, 0);
+        PostMessageW(host_, WM_COMMAND, MAKEWPARAM(2, !snapshot_.usageEnabled), 0);
     } else if (h.action == 205) {
         ShellExecuteW(window_, L"open", directory_.c_str(), nullptr, nullptr, SW_SHOW);
-    } else if (h.action == 206) {
-        if (MessageBoxW(window_, L"清除全部使用历史？\n提醒、名称和分组将保留。此操作无法撤销。",
-                        L"清除使用历史", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES &&
-            service_) {
-            service_->send({Command::Clear});
+    } else if (h.action == 206 || h.action == 222) {
+        const bool traffic = h.action == 222;
+        if (service_ && MessageBoxW(window_, traffic ? L"清除全部流量记录？" : L"清除全部用时记录？",
+                                   traffic ? L"清除流量记录" : L"清除用时记录",
+                                   MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
+            service_->send({traffic ? Command::ClearNetwork : Command::Clear});
             request();
         }
     } else if (h.action == 207) {
-        promptReminder(h.app);
-    } else if (h.action == 215 || h.action == 216) {
-        promptReminder({}, h.action == 215, h.action == 216);
+        editReminder(h.app, ReminderKind::App);
+    } else if (h.action == 215) {
+        editReminder({}, ReminderKind::Device);
+    } else if (h.action == 216) {
+        addAppReminder();
     } else if (h.action == 214) {
-        if (service_)
+        if (service_ && remindersReady())
             if (auto view = reminder({})) {
                 Command command;
                 command.kind = Command::SetReminder;
@@ -591,15 +700,28 @@ void Ui::act(Hit h) {
                 service_->send(std::move(command));
                 request();
             }
+    } else if (h.action == 220 || h.action == 221) {
+        const bool authorize = snapshot_.network.status.phase == NetworkPhase::Authorization;
+        PostMessageW(host_, WM_COMMAND, MAKEWPARAM(h.action == 220 ? 6 : 7, authorize), 0);
+    } else if (h.action == 224) {
+        editReminder(h.app, ReminderKind::Network);
+    } else if (h.action == 225 && service_ && remindersReady() &&
+               !snapshot_.network.reminderReadFailed) {
+        Command command{Command::SetNetworkRule};
+        const auto &rule = snapshot_.network.totalReminder.rule;
+        command.value = rule.threshold;
+        command.enabled = !rule.enabled;
+        service_->send(std::move(command));
+        request();
     } else if (h.action == 212 || h.action == 213) {
         promptApp(h.app, h.action == 213);
     } else if (h.action == 217) {
         promptMembers(h.app);
     } else if (h.action == 211) {
         selected_ = h.app;
-        page_ = 3;
+        page_ = detailPage;
         scroll_ = 0;
-        detailScroll_ = 0;
+        bodyScroll_ = 0;
         request();
     } else if (h.action == 301 || h.action == 302) {
         weekly_ = h.action == 302;
@@ -707,6 +829,12 @@ LRESULT CALLBACK Ui::proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         self->hover_ = -1;
         InvalidateRect(h, nullptr, FALSE);
         break;
+    case WM_ACTIVATE:
+        if (LOWORD(w) != WA_INACTIVE && self->page_ == settingsPage) {
+            self->autoStart_ = autoStartEnabled();
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        break;
     case WM_PAINT:
         self->paint();
         return 0;
@@ -768,56 +896,52 @@ LRESULT CALLBACK Ui::proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         break;
     case WM_MOUSEWHEEL: {
-        if (self->page_ == 3) {
-            self->scrollDetail(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -ui::metrics::row
-                                                             : ui::metrics::row);
+        const int direction = GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1;
+        if (self->page_ == detailPage || self->page_ == remindersPage || self->page_ == settingsPage) {
+            self->scrollBody(direction * size::row);
             return 0;
-        }
-        if (self->page_ != 0 && self->page_ != 1)
-            return 0;
-        int count = 0;
-        if (self->page_ == 1) {
-            for (const auto &view : self->snapshot_.reminders)
-                if (view.rule.kind == ReminderKind::App)
-                    ++count;
-        } else {
-            for (const auto &row : self->snapshot_.apps)
-                if (row.used > 0)
-                    ++count;
         }
         RECT client{};
         GetClientRect(h, &client);
-        int height = MulDiv(client.bottom, 96, GetDpiForWindow(h));
-        int visible = self->listCapacity(static_cast<float>(height));
-        int previous = self->scroll_;
-        self->scroll_ = std::clamp(self->scroll_ - (GET_WHEEL_DELTA_WPARAM(w) > 0 ? 1 : -1), 0,
-                                   std::max(0, count - visible));
-        if (previous != self->scroll_)
-            self->refreshVisibleIcons();
-        self->hover_ = self->focus_ = -1;
-        InvalidateRect(h, nullptr, FALSE);
+        self->scrollRanking(direction, client.bottom * 96.0f / GetDpiForWindow(h));
         return 0;
     }
     case WM_KEYDOWN:
-        if (self->page_ == 3 && (w == VK_HOME || w == VK_END || w == VK_PRIOR || w == VK_NEXT)) {
-            int delta = w == VK_HOME    ? -self->detailScrollMax_
-                        : w == VK_END   ? self->detailScrollMax_
-                        : w == VK_PRIOR ? -ui::metrics::preferenceRow
-                                        : ui::metrics::preferenceRow;
-            self->scrollDetail(delta);
+        if (w == VK_HOME || w == VK_END || w == VK_PRIOR || w == VK_NEXT) {
+            if (self->page_ == detailPage || self->page_ == remindersPage || self->page_ == settingsPage) {
+                const auto page = static_cast<int>(std::max<float>(
+                    size::row, self->bodyViewport_.bottom - self->bodyViewport_.top - size::row));
+                const int delta = w == VK_HOME ? -self->bodyScrollMax_
+                    : w == VK_END ? self->bodyScrollMax_ : w == VK_PRIOR ? -page : page;
+                self->scrollBody(delta);
+                return 0;
+            }
+            RECT client{};
+            GetClientRect(h, &client);
+            const auto height = client.bottom * 96.0f / GetDpiForWindow(h);
+            const auto page = self->listCapacity(height);
+            const int delta = w == VK_HOME ? -self->scroll_ : w == VK_END ? self->rankingCount()
+                : w == VK_PRIOR ? -page : page;
+            self->scrollRanking(delta, height);
             return 0;
         }
-        if (GetKeyState(VK_CONTROL) < 0 && w >= '1' && w <= '3') {
-            self->act({{}, 100 + static_cast<int>(w - '1'), {}});
+        if (GetKeyState(VK_CONTROL) < 0 && w >= '1' && w <= '4') {
+            self->act({{}, firstNavigation + static_cast<int>(w - '1'), {}});
             return 0;
         }
         if ((w == VK_LEFT || w == VK_RIGHT) && self->focus_ >= 0 &&
             self->focus_ < static_cast<int>(self->hits_.size())) {
             auto action = self->hits_[self->focus_].action;
-            if ((action >= 100 && action <= 102) || (action >= 301 && action <= 302)) {
-                int first = action <= 102 ? 100 : 301, count = first == 100 ? 3 : 2;
-                self->act(
-                    {{}, first + (action - first + (w == VK_RIGHT ? 1 : count - 1)) % count, {}});
+            const bool tab = action >= firstNavigation && action < firstNavigation + navigationCount;
+            if (tab || (action >= 301 && action <= 302)) {
+                int first = tab ? firstNavigation : 301, count = tab ? navigationCount : 2;
+                const int next = first + (action - first + (w == VK_RIGHT ? 1 : count - 1)) % count;
+                const auto role = self->hits_[self->focus_].role;
+                self->act({{}, next, {}});
+                // Retain segment focus so successive arrows continue to switch options.
+                for (size_t i = 0; i < self->hits_.size(); ++i)
+                    if (self->hits_[i].action == next && self->hits_[i].role == role)
+                        self->focus_ = static_cast<int>(i);
                 return 0;
             }
         }
@@ -833,13 +957,12 @@ LRESULT CALLBACK Ui::proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             const auto &hit = self->hits_[self->focus_];
             if (hit.contentBottom > 0) {
-                if (hit.contentTop - self->detailScroll_ < self->detailViewport_.top)
-                    self->detailScroll_ =
-                        static_cast<int>(hit.contentTop - self->detailViewport_.top);
-                else if (hit.contentBottom - self->detailScroll_ > self->detailViewport_.bottom)
-                    self->detailScroll_ =
-                        static_cast<int>(hit.contentBottom - self->detailViewport_.bottom);
-                self->detailScroll_ = std::clamp(self->detailScroll_, 0, self->detailScrollMax_);
+                if (hit.contentTop - self->bodyScroll_ < self->bodyViewport_.top)
+                    self->bodyScroll_ = static_cast<int>(std::floor(hit.contentTop - self->bodyViewport_.top));
+                else if (hit.contentBottom - self->bodyScroll_ > self->bodyViewport_.bottom)
+                    self->bodyScroll_ = static_cast<int>(std::ceil(hit.contentBottom - self->bodyViewport_.bottom));
+                self->bodyScroll_ = std::clamp(self->bodyScroll_, 0, self->bodyScrollMax_);
+                self->refreshVisibleIcons();
             }
             InvalidateRect(h, nullptr, FALSE);
             return 0;
@@ -849,7 +972,7 @@ LRESULT CALLBACK Ui::proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             self->act(self->hits_[self->focus_]);
             return 0;
         }
-        if (w == VK_ESCAPE && self->page_ == 3) {
+        if (w == VK_ESCAPE && self->page_ == detailPage) {
             self->act({{}, 100, {}});
             return 0;
         }
@@ -861,8 +984,11 @@ LRESULT CALLBACK Ui::proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         self->window_ = nullptr;
         self->pendingMerge_.clear();
         self->pendingMembers_.clear();
+        self->pendingReminderChoices_ = false;
+        self->reminderSection_ = ReminderSection::None;
         self->paintCache_ = {};
         self->snapshot_ = {};
+        self->reminderRows_ = std::vector<ReminderRow>{};
         self->requestedIconApps_.clear();
         self->requestedIconCount_ = 0;
         ++self->request_;
@@ -878,11 +1004,16 @@ LRESULT CALLBACK Ui::proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 bool Ui::renderPng(const std::filesystem::path &path, Snapshot snapshot, int page,
-                   std::string selected, int width, int height) {
+                   std::string selected, int width, int height, int contentScroll) {
     page_ = page;
+    bodyScroll_ = std::max(0, contentScroll);
     selected_ = std::move(selected);
-    snapshot_ = std::move(snapshot);
-    if (page_ == 3 && !snapshot_.selected.app.id.empty())
+    snapshot.page = static_cast<ViewPage>(page);
+    snapshot.ready = true;
+    setSnapshot(std::move(snapshot));
+    if (page_ == settingsPage)
+        autoStart_ = autoStartEnabled();
+    if (page_ == detailPage && !snapshot_.selected.app.id.empty())
         selected_ = snapshot_.selected.app.id;
     day_ = snapshot_.day;
     weekly_ = snapshot_.weekly;

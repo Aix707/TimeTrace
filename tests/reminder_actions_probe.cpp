@@ -108,7 +108,7 @@ int wmain(int argc, wchar_t **argv) {
             tt::Storage db(path);
             db.app({"a", L"action fixture", {}});
             db.setReminder("a", 60000);
-            db.setSetting("paused", "1");
+            db.setSetting("usage.enabled", "0");
             db.save({{"a", tt::utcNow() - 120000, 60000}});
             for (auto &r : db.reminderRules())
                 if (r.kind == tt::ReminderKind::App)

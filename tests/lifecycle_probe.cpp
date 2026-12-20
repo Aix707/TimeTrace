@@ -7,7 +7,19 @@
 #include <sqlite3.h>
 #include <string>
 #include <vector>
+#include "ui_metrics.h"
 namespace {
+namespace size = tt::ui::metrics;
+int preferenceRight(int width) {
+    const auto padding = std::clamp(width * .05f, 32.0f, 72.0f);
+    return width - static_cast<int>(std::max(padding, (width - size::contentWidth) / 2.0f)) -
+           size::inset;
+}
+int appReminderCenter(int row, int height, int scrollToEndCount = 0) {
+    auto bottom = size::firstAppReminderRow + scrollToEndCount * size::preferenceRow;
+    auto scroll = scrollToEndCount ? std::max(0, bottom - height + size::rankingBottom) : 0;
+    return size::firstAppReminderRow + row * size::preferenceRow + size::preferenceRow / 2 - scroll;
+}
 HWND findWindow(DWORD pid, const wchar_t *cls) {
     struct Find {
         DWORD pid;
@@ -206,13 +218,25 @@ int wmain(int argc, wchar_t **argv) {
         int width = MulDiv(client.right, 96, dpi), height = MulDiv(client.bottom, 96, dpi);
         int edge = static_cast<int>(width * .05f),
             groupRight = width - std::max(edge, (width - 820) / 2);
+        const int reminderRight = preferenceRight(width);
+        constexpr int restCenter = size::preferenceTop + size::sectionHeader + size::preferenceRow / 2;
+        constexpr int restValueOffset = size::toggleColumn + size::reminderColumn / 2;
+        constexpr int appUsageOffset = size::reminderColumn + size::gap + size::reminderColumn / 2;
         auto screenHit = [&](int x, int y) {
             POINT point{MulDiv(x, dpi, 96), MulDiv(y, dpi, 96)};
             ClientToScreen(window, &point);
             return SendMessageW(window, WM_NCHITTEST, 0, MAKELPARAM(point.x, point.y));
         };
-        framePassed = framePassed && screenHit(width - 77, 32) == HTMAXBUTTON &&
-                      screenHit(260, 32) == HTCAPTION && screenHit(width / 2, 32) == HTCLIENT;
+        const auto maximizeHit = screenHit(width - 77, 32);
+        const auto captionHit = screenHit(260, 32);
+        // The center of the window falls in the gap between the two middle tabs.
+        const auto navigationHit = screenHit(width / 2 + 42, 32);
+        framePassed = framePassed && maximizeHit == HTMAXBUTTON &&
+                      captionHit == HTCAPTION && navigationHit == HTCLIENT;
+        if (maximizeHit != HTMAXBUTTON || captionHit != HTCAPTION || navigationHit != HTCLIENT)
+            fwprintf(stderr, L"Frame hit test at cycle %d (%dx%d): %lld %lld %lld\n",
+                     i + 1, width, height, static_cast<long long>(maximizeHit),
+                     static_cast<long long>(captionHit), static_cast<long long>(navigationHit));
         if (i == 0) {
             capture(window, output + L".overview.bmp");
             click(window, 200, static_cast<int>(height * .60f + 74));
@@ -220,7 +244,8 @@ int wmain(int argc, wchar_t **argv) {
             // An empty historical date must retain the selected application's identity.
             click(window, width / 2 - 156, 112);
             capture(window, output + L".detail-history.bmp");
-            click(window, width - edge - 192, height - 38);
+            click(window, groupRight - size::actionWidth - size::gap - size::actionWidth / 2,
+                  height - 38);
             auto rename = findWindow(app.dwProcessId, L"TimeTrace.Rename");
             if (rename) {
                 wchar_t initial[80]{};
@@ -229,7 +254,8 @@ int wmain(int argc, wchar_t **argv) {
                 finishDialog(rename, IDCANCEL);
             }
             click(window, width / 2, 112);
-            click(window, width - edge - 196, static_cast<int>(height * .60f + 80));
+            click(window, groupRight - size::inset - size::compactWidth - size::gap -
+                              size::valueWidth / 2, static_cast<int>(height * .60f + 80));
             auto dialog = findWindow(app.dwProcessId, L"TimeTrace.Reminder");
             if (dialog) {
                 auto edit = GetDlgItem(dialog, 100), save = GetDlgItem(dialog, IDOK);
@@ -252,25 +278,26 @@ int wmain(int argc, wchar_t **argv) {
             }
         }
         if (i == 1) {
-            click(window, width / 2 + 84, 34);
+            click(window, width / 2 + 126, 34);
             capture(window, output + L".settings.bmp");
             // The Run key belongs to the user's real installation; leave it untouched.
-            click(window, groupRight - 84, 328);
-            capture(window, output + L".settings-paused.bmp");
-            click(window, groupRight - 84, 564);
+            click(window, groupRight - 46, 334);
+            capture(window, output + L".settings-usage-off.bmp");
+            click(window, groupRight - 84, 642);
             auto confirmation = findWindow(app.dwProcessId, L"#32770");
             clearCancelPassed = confirmation != nullptr;
             if (confirmation) {
                 finishDialog(confirmation, IDNO);
                 Sleep(100);
             }
-            click(window, groupRight - 84, 328);
+            click(window, groupRight - 46, 334);
             settingsVisited = true;
         }
         if (i == 2) {
-            click(window, width / 2 - 84, 34);
+            click(window, width / 2 - 126, 34);
             click(window, 200, static_cast<int>(height * .60f + 74));
-            click(window, width - edge - 192, height - 38);
+            click(window, groupRight - size::actionWidth - size::gap - size::actionWidth / 2,
+                  height - 38);
             auto dialog = findWindow(app.dwProcessId, L"TimeTrace.Rename");
             if (dialog) {
                 capture(dialog, output + L".rename-dialog.bmp");
@@ -280,7 +307,7 @@ int wmain(int argc, wchar_t **argv) {
                 renamed = true;
                 Sleep(300);
             }
-            click(window, width - edge - 60, height - 38);
+            click(window, groupRight - size::actionWidth / 2, height - 38);
             dialog = waitWindow(app.dwProcessId, L"TimeTrace.Merge");
             if (dialog) {
                 capture(dialog, output + L".merge-dialog.bmp");
@@ -331,7 +358,8 @@ int wmain(int argc, wchar_t **argv) {
                     merged = true;
                     Sleep(300);
                     capture(window, output + L".detail-merged.bmp");
-                    click(window, width - edge - 192, height - 38);
+                    click(window, groupRight - size::actionWidth - size::gap - size::actionWidth / 2,
+                          height - 38);
                     auto renamedDialog = findWindow(app.dwProcessId, L"TimeTrace.Rename");
                     if (renamedDialog) {
                         wchar_t initial[80]{};
@@ -347,7 +375,7 @@ int wmain(int argc, wchar_t **argv) {
             auto openMembers = [&] {
                 SendMessageW(window, WM_KEYDOWN, VK_END, 0);
                 Sleep(100);
-                click(window, width - edge - 64, height - 112);
+                click(window, groupRight - size::inset - size::compactWidth / 2, height - 112);
                 return waitWindow(app.dwProcessId, L"TimeTrace.GroupMembers");
             };
             auto dialog = openMembers();
@@ -418,7 +446,7 @@ int wmain(int argc, wchar_t **argv) {
                     finishDialog(dialog, IDCANCEL);
             }
             if (memberMovePassed) {
-                click(window, width - edge - 60, height - 38);
+                click(window, groupRight - size::actionWidth / 2, height - 38);
                 dialog = waitWindow(app.dwProcessId, L"TimeTrace.Merge");
                 if (dialog) {
                     auto search = GetDlgItem(dialog, 102), list = GetDlgItem(dialog, 100);
@@ -444,7 +472,10 @@ int wmain(int argc, wchar_t **argv) {
             SendMessageW(window, WM_KEYDOWN, VK_END, 0);
             Sleep(100);
             capture(window, output + L".detail-sources-minimum.bmp");
-            click(window, 920 - 46 - 64, 680 - 112);
+            RECT minimum{};
+            GetClientRect(window, &minimum);
+            click(window, preferenceRight(MulDiv(minimum.right, 96, dpi)) - size::compactWidth / 2,
+                  MulDiv(minimum.bottom, 96, dpi) - 112);
             dialog = waitWindow(app.dwProcessId, L"TimeTrace.GroupMembers");
             if (dialog) {
                 sourceMinimumPassed = ListView_GetItemCount(GetDlgItem(dialog, 100)) == 4;
@@ -455,9 +486,9 @@ int wmain(int argc, wchar_t **argv) {
             Sleep(150);
         }
         if (i == 3) {
-            click(window, width / 2, 34);
-            click(window, groupRight - 46, 204);
-            click(window, groupRight - 104, 284);
+            click(window, width / 2 + 42, 34);
+            click(window, reminderRight - 22, restCenter);
+            click(window, reminderRight - restValueOffset, restCenter);
             auto dialog = findWindow(app.dwProcessId, L"TimeTrace.Reminder");
             if (dialog) {
                 SendMessageW(GetDlgItem(dialog, 100), WM_SETTEXT, 0,
@@ -466,7 +497,8 @@ int wmain(int argc, wchar_t **argv) {
                 deviceSaved = true;
                 Sleep(200);
             }
-            click(window, groupRight - 60, 412);
+            click(window, reminderRight - size::actionWidth / 2,
+                  size::appReminderTop + size::control / 2);
             dialog = findWindow(app.dwProcessId, L"TimeTrace.AddReminder");
             if (dialog) {
                 capture(dialog, output + L".add-dialog.bmp");
@@ -489,7 +521,7 @@ int wmain(int argc, wchar_t **argv) {
                     SendMessageW(dialog, WM_CLOSE, 0, 0);
             }
             capture(window, output + L".reminders.bmp");
-            click(window, groupRight - 196, 506);
+            click(window, reminderRight - appUsageOffset, appReminderCenter(0, height));
             dialog = findWindow(app.dwProcessId, L"TimeTrace.Reminder");
             directEditOpened = dialog != nullptr;
             if (dialog)
@@ -497,11 +529,13 @@ int wmain(int argc, wchar_t **argv) {
         }
         if (i == 4) {
             // Tab/arrow navigation uses the same interactive segmented controls.
-            click(window, width / 2 - 84, 34);
+            click(window, width / 2 - 42, 34);
             SendMessageW(window, WM_KEYDOWN, VK_TAB, 0);
+            // Advance from the first tab to Reminders.
+            SendMessageW(window, WM_KEYDOWN, VK_RIGHT, 0);
             SendMessageW(window, WM_KEYDOWN, VK_RIGHT, 0);
             Sleep(100);
-            click(window, groupRight - 104, 284);
+            click(window, reminderRight - restValueOffset, restCenter);
             auto dialog = findWindow(app.dwProcessId, L"TimeTrace.Reminder");
             keyboardPassed = dialog != nullptr;
             if (dialog)
@@ -513,19 +547,27 @@ int wmain(int argc, wchar_t **argv) {
             Sleep(200);
             RECT minimum{};
             GetClientRect(window, &minimum);
+            if (minimum.right < MulDiv(920, dpi, 96) || minimum.bottom < MulDiv(680, dpi, 96))
+                fwprintf(stderr, L"Minimum client at %u DPI: %ld x %ld\n", dpi,
+                         minimum.right, minimum.bottom);
             framePassed = framePassed && minimum.right >= MulDiv(920, dpi, 96) &&
                           minimum.bottom >= MulDiv(680, dpi, 96);
-            PostMessageW(window, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), 0);
+            SendMessageW(window, WM_KEYDOWN, VK_END, 0);
             Sleep(150);
             capture(window, output + L".reminders-scrolled.bmp");
-            int minimumRight = MulDiv(minimum.right, 96, dpi) - 50;
-            click(window, minimumRight - 196, 586);
-            auto dialog = findWindow(app.dwProcessId, L"TimeTrace.Reminder");
-            if (dialog) {
-                wchar_t label[100]{};
-                GetWindowTextW(FindWindowExW(dialog, nullptr, L"STATIC", nullptr), label, 100);
-                reminderScrollPassed = wcsstr(label, L"资源管理器") != nullptr;
-                finishDialog(dialog, IDCANCEL);
+            const auto minimumRight = preferenceRight(MulDiv(minimum.right, 96, dpi));
+            const auto minimumHeight = MulDiv(minimum.bottom, 96, dpi);
+            // Windows may localize the Explorer name, so verify the dialog after scrolling.
+            constexpr int fixtureReminders = 3;
+            for (int row = 0; row < fixtureReminders && !reminderScrollPassed; ++row) {
+                click(window, minimumRight - appUsageOffset,
+                      appReminderCenter(row, minimumHeight, fixtureReminders));
+                if (auto dialog = findWindow(app.dwProcessId, L"TimeTrace.Reminder")) {
+                    wchar_t label[100]{};
+                    GetWindowTextW(FindWindowExW(dialog, nullptr, L"STATIC", nullptr), label, 100);
+                    reminderScrollPassed = wcsstr(label, L"资源管理器") != nullptr;
+                    finishDialog(dialog, IDCANCEL);
+                }
             }
         }
         if (i == 6) {
@@ -547,6 +589,10 @@ int wmain(int argc, wchar_t **argv) {
             wait(launch(exe, args));
             Sleep(200);
             framePassed = framePassed && !IsIconic(window);
+            if (!framePassed)
+                fwprintf(stderr, L"Frame after maximize: client %ld x %ld, work area %ld x %ld\n",
+                         maximized.right, maximized.bottom, monitor.rcWork.right - monitor.rcWork.left,
+                         monitor.rcWork.bottom - monitor.rcWork.top);
         }
         RECT closing{};
         GetClientRect(window, &closing);

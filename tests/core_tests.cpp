@@ -245,6 +245,16 @@ void engineTests() {
     d.add("a", 1000000);
     require(d.evaluate(true).empty() && view(d, 1).used == 0,
             "Disabled device does not accumulate");
+    auto hourly = rules[0];
+    hourly.threshold = 60 * 60000;
+    d.load({hourly}, {}, {}, day, true);
+    d.add("a", hourly.threshold);
+    require(d.evaluate(true).size() == 1, "Hourly device reminder fires at 60 minutes");
+    d.add("b", 12 * 60000);
+    const auto progress = view(d, 1);
+    require(formatDuration(progress.used) == L"1小时12分钟" &&
+                formatDuration(progress.rule.threshold) == L"1小时" && d.evaluate(true).empty(),
+            "Device view retains whole-session usage and the original interval after notifying");
     // Shared chain integration: no activity on an idle, locked or paused period.
     ReminderEngine chain("chain");
     chain.load({rules[0]}, {}, {}, day, true);
@@ -1247,7 +1257,7 @@ void identityStorageTests(const std::filesystem::path &dir) {
         db.registerApp({"unknown-frame:20", L"Unknown frame", {}});
         db.save({{"unknown:10", start + 7500, 400}, {"unknown-frame:20", start + 7900, 600}});
         view = db.snapshot(day, false);
-        require(view.unidentified == 1000 && view.total == 8500 && view.apps.size() == 2 &&
+        require(view.total == 8500 && view.apps.size() == 2 &&
                     db.applications().size() == 2,
                 "Unidentified usage contributes to totals outside the application list");
     }

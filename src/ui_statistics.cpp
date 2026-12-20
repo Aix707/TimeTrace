@@ -16,15 +16,14 @@ std::wstring displayDay(const std::string &day, bool weekday = true) {
         ++n;
     return date + L"  " + names[n];
 }
-std::wstring usageLabel(const std::string &day, bool weekly, bool paused) {
+std::wstring usageLabel(const std::string &day, bool weekly) {
     bool current =
         weekly ? weekStart(day) == weekStart(localDay(utcNow())) : day == localDay(utcNow());
-    std::wstring label =
-        weekly ? (current ? L"本周用时" : L"当周用时") : (current ? L"今日用时" : L"当日用时");
-    return paused ? label + L" · 已暂停" : label;
+    return weekly ? (current ? L"本周用时" : L"当周用时") : (current ? L"今日用时" : L"当日用时");
 }
 } // namespace
-void Ui::drawPeriod(ui::Canvas &c, float x, float right, float top) {
+void Ui::drawPeriod(ui::Canvas &c, float x, float right) {
+    constexpr float top = size::periodTop;
     segments(c, {right - 176, top, right, top + size::control}, {L"按天", L"按周"}, weekly_ ? 1 : 0,
              301);
     std::wstring period = weekly_ ? displayDay(weekStart(day_), false) + L" — " +
@@ -88,40 +87,62 @@ void Ui::drawChart(ui::Canvas &c, float x, float right, float top, float bottom,
     if (!weekly_)
         c.text(L"24时", {chartRight - 48, bottom + 8, chartRight, bottom + 36}, size::body,
                theme::tertiary, 400, DWRITE_TEXT_ALIGNMENT_TRAILING);
-    if (!total && page_ == 3)
+    if (!total && page_ == static_cast<int>(ViewPage::Detail))
         c.text(L"暂无使用记录", {x, top, chartRight, bottom}, size::body, theme::tertiary, 400,
                DWRITE_TEXT_ALIGNMENT_CENTER);
 }
 void Ui::drawUsage(ui::Canvas &c, float x, float right, float height, Millis total) {
-    drawPeriod(c, x, right, 94);
-    float summary = height * .20f;
-    c.text(usageLabel(day_, weekly_, snapshot_.paused), {x, summary, right, summary + 28},
-           size::body, theme::secondary, 400, DWRITE_TEXT_ALIGNMENT_CENTER);
-    c.duration(total, {x, summary + 29, right, summary + 104});
+    drawPeriod(c, x, right);
+    drawTotal(c, x, right, height * .20f, usageLabel(day_, weekly_),
+              ui::durationLabel(total));
     drawChart(c, x, right, height * .36f, height * .60f - 60, total);
+}
+void Ui::drawTotal(ui::Canvas &c, float x, float right, float top,
+                   const std::wstring &label, const std::wstring &value) {
+    c.text(label, {x, top, right, top + 28}, size::body, theme::secondary, 400,
+           DWRITE_TEXT_ALIGNMENT_CENTER);
+    c.largeNumber(value, {x, top + 29, right, top + 104});
+}
+void Ui::rankingHeader(ui::Canvas &c, float x, float right, float top, int count,
+                       int visible, const wchar_t *empty) {
+    c.line(x, top - size::gap, right, top - size::gap, theme::separator);
+    c.text(L"应用排行", {x, top, right, top + 32}, size::title, theme::text, 600);
+    if (!count)
+        c.text(empty, {x, top + size::rankingGap, right, top + size::rankingGap + size::row},
+               size::body, theme::secondary, 400, DWRITE_TEXT_ALIGNMENT_CENTER);
+    else if (visible < count)
+        c.text(std::to_wstring(scroll_ + 1) + L"–" + std::to_wstring(scroll_ + visible) + L" / " +
+                   std::to_wstring(count),
+               {right - 150, top, right, top + 32}, size::body, theme::tertiary, 400,
+               DWRITE_TEXT_ALIGNMENT_TRAILING);
+}
+void Ui::rankingRow(ui::Canvas &c, float x, float right, float top, const AppInfo &app,
+                    const std::shared_ptr<void> &icon, const std::wstring &value, bool open) {
+    const D2D1_RECT_F row{x - 8, top, right + 8, top + size::row};
+    if (open && hovered(row))
+        c.fill(row, theme::hover, size::radius);
+    applicationIcon(c, icon, {x, top + 16, x + size::icon, top + 16 + size::icon});
+    c.text(app.name, {x + 52, top, x + std::min(276.0f, (right - x) * .33f), top + size::row},
+           size::body);
+    c.text(value, {right - 144, top, right - (open ? 28 : 0), top + size::row}, size::body, theme::text, 600,
+           DWRITE_TEXT_ALIGNMENT_TRAILING);
+    if (open) {
+        c.symbol(L'\xE76C', {right - 16, top + 16, right + 4, top + 48}, size::body, theme::tertiary);
+        hits_.push_back({row, 211, app.id});
+    }
 }
 void Ui::drawOverview(ui::Canvas &c, float x, float right, float height) {
     drawUsage(c, x, right, height, snapshot_.total);
-    float listTop = height * .60f;
-    c.line(x, listTop - size::gap, right, listTop - size::gap, theme::separator);
-    c.text(L"应用使用", {x, listTop, right, listTop + 32}, size::title, theme::text, 600);
-    if (snapshot_.unidentified > 0)
-        c.text(L"未识别用时 " + ui::timeText(snapshot_.unidentified),
-               {x + 128, listTop, right - 160, listTop + 32}, size::body, theme::secondary, 400,
-               DWRITE_TEXT_ALIGNMENT_TRAILING);
-    int count = 0;
-    for (const auto &row : snapshot_.apps)
-        if (row.used > 0)
-            ++count;
+    const float listTop = rankingTop(height);
+    const int count = rankingCount();
     int capacity = listCapacity(height);
     scroll_ = std::clamp(scroll_, 0, std::max(0, count - capacity));
-    if (!count)
-        c.text(L"暂无使用记录", {x, listTop + 64, right, listTop + 100}, size::title,
-               theme::secondary, 400, DWRITE_TEXT_ALIGNMENT_CENTER);
+    const int rows = std::min(count - scroll_, capacity);
+    rankingHeader(c, x, right, listTop, count, rows, L"暂无用时记录");
     const UINT32 palette[] = {theme::blue,   theme::green, theme::indigo,
                               theme::orange, theme::pink,  theme::purple};
     int index = 0, visible = 0;
-    float y = listTop + size::overviewListGap;
+    float y = listTop + size::rankingGap;
     for (const auto &row : snapshot_.apps) {
         if (row.used <= 0)
             continue;
@@ -130,32 +151,18 @@ void Ui::drawOverview(ui::Canvas &c, float x, float right, float height) {
             continue;
         if (visible >= capacity)
             break;
-        D2D1_RECT_F rect{x - 8, y, right + 8, y + size::row};
-        if (hovered(rect))
-            c.fill(rect, theme::hover, size::radius);
-        applicationIcon(c, row.icon, {x, y + 16, x + size::icon, y + 16 + size::icon});
-        c.text(row.app.name, {x + 56, y + 8, x + std::min(276.0f, (right - x) * .30f), y + 56},
-               size::body);
-        float trackLeft = x + std::min(300.0f, (right - x) * .34f), trackRight = right - 212;
+        rankingRow(c, x, right, y, row.app, row.icon, formatDuration(row.used), true);
+        float trackLeft = x + std::min(300.0f, (right - x) * .36f), trackRight = right - 160;
         float fraction = static_cast<float>(row.used) / std::max<Millis>(snapshot_.total, 1);
         if (trackRight > trackLeft)
             c.fill({trackLeft, y + 30,
                     trackLeft + std::max(3.0f, (trackRight - trackLeft) * fraction), y + 35},
                    palette[n % 6], 2.5f);
-        c.text(ui::timeText(row.used), {right - 192, y + 8, right - 28, y + 56}, size::body,
-               theme::text, 400, DWRITE_TEXT_ALIGNMENT_TRAILING);
-        c.symbol(L'\xE76C', {right - 16, y + 16, right + 4, y + 48}, size::body, theme::tertiary);
-        hits_.push_back({rect, 211, row.app.id});
-        if (visible + 1 < std::min(count - scroll_, capacity))
+        if (visible + 1 < rows)
             c.line(x + 56, y + size::row, right, y + size::row, theme::separator);
         y += size::row;
         ++visible;
     }
-    if (count > capacity)
-        c.text(std::to_wstring(scroll_ + 1) + L"–" + std::to_wstring(scroll_ + visible) + L" / " +
-                   std::to_wstring(count),
-               {right - 180, listTop, right, listTop + 32}, size::body, theme::tertiary, 400,
-               DWRITE_TEXT_ALIGNMENT_TRAILING);
 }
 void Ui::drawDetail(ui::Canvas &c, float x, float right, float height) {
     drawUsage(c, x, right, height, snapshot_.selectedTotal);
@@ -166,13 +173,9 @@ void Ui::drawDetail(ui::Canvas &c, float x, float right, float height) {
     float barTop = height - size::detailBarBottom - size::control;
     float sourceTop = reminderTop + 40 + size::preferenceRow + size::gap +
                       (actions ? size::control + size::gap : 0);
-    detailViewport_ = {x - 1, reminderTop, right + 1, barTop - 16};
-    detailScrollMax_ = static_cast<int>(
-        std::max(0.0f, sourceTop + 40 + size::preferenceRow - detailViewport_.bottom));
-    detailScroll_ = std::clamp(detailScroll_, 0, detailScrollMax_);
     auto firstHit = hits_.size();
-    c.rt->PushAxisAlignedClip(detailViewport_, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    reminderTop -= detailScroll_;
+    beginBody(c, {x - 1, reminderTop, right + 1, barTop - 16},
+              sourceTop + 40 + size::preferenceRow);
     c.text(L"应用提醒", {x, reminderTop, right, reminderTop + 32}, size::title, theme::text, 600);
     float rowTop = reminderTop + 40;
     c.card({x, rowTop, right, rowTop + size::preferenceRow});
@@ -182,7 +185,7 @@ void Ui::drawDetail(ui::Canvas &c, float x, float right, float height) {
         column.bottom = reminderTop + 32;
         c.text(L"每日时长", column, size::body, theme::secondary, 400,
                DWRITE_TEXT_ALIGNMENT_CENTER);
-        appReminderRow(c, *view, x, right, rowTop, false);
+        appReminderRow(c, *view, x, right, rowTop);
         if (actions)
             reminderActions(c, right - size::inset, rowTop + size::preferenceRow + size::gap,
                             selected_);
@@ -190,36 +193,17 @@ void Ui::drawDetail(ui::Canvas &c, float x, float right, float height) {
         c.rowText(L"尚未设置", {}, x + size::inset, rowTop, right - 180);
         button(c, ui::controlRect(right - size::inset, rowTop + 22), L"添加提醒", 207, selected_,
                true);
-    } else
-        c.rowText(L"此项暂无法设置提醒", {}, x + size::inset, rowTop, right - size::inset);
-    sourceTop -= detailScroll_;
+    }
     c.text(L"应用来源", {x, sourceTop, right, sourceTop + 32}, size::title, theme::text, 600);
     float sourceRow = sourceTop + 40;
     c.card({x, sourceRow, right, sourceRow + size::preferenceRow});
-    if (sourceRow + 26 >= detailViewport_.top && sourceRow + 54 <= detailViewport_.bottom)
-        c.rowText(std::to_wstring(snapshot_.members.size()) + L" 个来源", {}, x + size::inset,
-                  sourceRow, right - 160);
+    c.rowText(std::to_wstring(snapshot_.members.size()) + L" 个来源", {}, x + size::inset,
+              sourceRow, right - 160);
     if (!snapshot_.members.empty()) {
         auto action = ui::controlRect(right - size::inset, sourceRow + 22, size::compactWidth);
-        if (action.top >= detailViewport_.top && action.bottom <= detailViewport_.bottom)
-            linkButton(c, action, L"管理", 217, selected_, false, true);
-        else
-            hits_.push_back({action, 217, selected_});
+        linkButton(c, action, L"管理", 217, selected_, false, true);
     }
-    c.rt->PopAxisAlignedClip();
-    for (size_t i = firstHit; i < hits_.size(); ++i) {
-        auto &hit = hits_[i];
-        hit.contentTop = hit.rect.top + detailScroll_;
-        hit.contentBottom = hit.rect.bottom + detailScroll_;
-        hit.rect.top = std::max(hit.rect.top, detailViewport_.top);
-        hit.rect.bottom = std::min(hit.rect.bottom, detailViewport_.bottom);
-    }
-    if (detailScrollMax_) {
-        float track = detailViewport_.bottom - detailViewport_.top;
-        float thumb = track * track / (track + detailScrollMax_);
-        float top = detailViewport_.top + (track - thumb) * detailScroll_ / detailScrollMax_;
-        c.fill({right + 10, top, right + 14, top + thumb}, theme::border, 2);
-    }
+    endBody(c, firstHit);
     const AppRow *chosen = snapshot_.selected.app.id == selected_ ? &snapshot_.selected : nullptr;
     AppRow fallback;
     if (!chosen)
@@ -242,11 +226,5 @@ void Ui::drawDetail(ui::Canvas &c, float x, float right, float height) {
             return app.id != selected_ && app.id != "app:unidentified" && app.hasUsage;
         }))
         button(c, ui::controlRect(right, barTop), L"合并记录", 213, selected_);
-}
-void Ui::scrollDetail(int delta) {
-    detailScroll_ = std::clamp(detailScroll_ + delta, 0, detailScrollMax_);
-    hover_ = focus_ = -1;
-    if (window_)
-        InvalidateRect(window_, nullptr, FALSE);
 }
 } // namespace tt

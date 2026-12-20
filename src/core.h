@@ -1,4 +1,5 @@
 #pragma once
+#include "network_data.h"
 #include "reminder_types.h"
 #include <cstdint>
 #include <functional>
@@ -62,12 +63,33 @@ struct MergeCandidate {
     Millis used{};
     std::shared_ptr<void> icon;
 };
+struct NetworkRow {
+    AppInfo app;
+    NetworkBytes bytes;
+    std::shared_ptr<void> icon;
+};
+struct NetworkReminderRow {
+    NetworkRule rule;
+    AppInfo app;
+    int64_t used{};
+    bool notified{};
+    std::shared_ptr<void> icon;
+};
+struct NetworkSnapshot {
+    NetworkStatus status;
+    NetworkBytes bytes;
+    std::vector<NetworkRow> apps;
+    NetworkReminderRow totalReminder;
+    std::vector<NetworkReminderRow> reminders;
+    std::vector<AppInfo> reminderChoices;
+    bool reminderChoicesLoaded{}, reminderReadFailed{};
+};
+enum class ViewPage { Usage, Reminders, Settings, Detail, Network };
 struct Snapshot {
     std::string day;
-    bool weekly{}, paused{};
+    bool weekly{}, usageEnabled{true};
     uint64_t request{};
     Millis total{}, selectedTotal{};
-    Millis unidentified{};
     std::vector<Millis> buckets;
     std::vector<AppRow> apps;
     AppRow selected;
@@ -77,7 +99,10 @@ struct Snapshot {
     std::string mergeFor;
     std::vector<MergeCandidate> mergeCandidates;
     std::vector<ReminderView> reminders;
+    NetworkSnapshot network;
     std::wstring error;
+    ViewPage page{ViewPage::Usage};
+    bool ready{};
 };
 std::wstring formatDuration(Millis ms);
 std::string applicationNameKey(const std::wstring &name);

@@ -37,6 +37,7 @@ class Storage {
     std::map<std::string, std::string> appMappings();
     std::string getSetting(const std::string &key, const std::string &fallback = {});
     void setSetting(const std::string &key, const std::string &value);
+    void migrateStatisticsSettings();
     void clear();
 
   private:

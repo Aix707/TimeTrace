@@ -1,5 +1,7 @@
 #include "ui.h"
 #include "notification_protocol.h"
+#include "network_storage.h"
+#include "network_windows.h"
 #include "reminders.h"
 #include <commctrl.h>
 #include <memory>
@@ -36,12 +38,14 @@ struct Application {
     std::filesystem::path directory;
     NOTIFYICONDATAW tray{};
     HWINEVENTHOOK hook{};
-    bool paused{}, locked{}, sleeping{};
+    bool locked{}, sleeping{};
+    tt::ReminderSection balloonSection{tt::ReminderSection::General};
     unsigned heartbeat{};
-    void observe(tt::Millis tick = -1, HWND window = nullptr) {
+    void observe(tt::Millis tick = -1, HWND window = nullptr, bool timerSample = false) {
         if (service) {
             tt::Command c;
-            c.sample = tt::captureSample(paused, locked, sleeping, tick, window);
+            c.sample = tt::captureSample(locked, sleeping, tick, window);
+            c.sample.heartbeat = timerSample;
             service->send(std::move(c));
         }
     }
@@ -52,27 +56,21 @@ struct Application {
         tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
         tray.uCallbackMessage = tt::WM_TRAY;
         tray.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
-        wcscpy_s(tray.szTip, paused ? L"TimeTrace · 已暂停" : L"TimeTrace · 正在统计");
+        wcscpy_s(tray.szTip, L"TimeTrace");
         Shell_NotifyIconW(NIM_ADD, &tray);
         tray.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &tray);
     }
-    void updateTray() {
-        tray.uFlags = NIF_TIP | NIF_SHOWTIP;
-        wcscpy_s(tray.szTip, paused ? L"TimeTrace · 已暂停" : L"TimeTrace · 正在统计");
-        Shell_NotifyIconW(NIM_MODIFY, &tray);
-    }
-    void toggle() {
-        paused = !paused;
-        observe();
-        updateTray();
-        if (ui->visible())
-            ui->request();
+    void configureUsage(bool enabled) {
+        tt::Command command{tt::Command::ConfigureUsage};
+        command.enabled = enabled;
+        command.sample = tt::captureSample(locked, sleeping);
+        service->send(std::move(command));
+        ui->request();
     }
     void menu() {
         HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, 1, L"打开 TimeTrace");
-        AppendMenuW(menu, MF_STRING, 2, paused ? L"恢复统计" : L"暂停统计");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, 3, L"退出 TimeTrace");
         POINT p{};
@@ -81,6 +79,17 @@ struct Application {
         TrackPopupMenu(menu, TPM_RIGHTBUTTON, p.x, p.y, 0, host, nullptr);
         PostMessageW(host, WM_NULL, 0, 0);
         DestroyMenu(menu);
+    }
+    void configureNetwork(bool enabled, bool reauthorize) {
+        tt::Command command{tt::Command::ConfigureNetwork};
+        command.enabled = enabled;
+        if (enabled && (reauthorize || !tt::network::collectorInstalled(tt::network::currentUserSid()))) {
+            auto handle = tt::network::authorizeCollector(host, false, command.networkError);
+            command.networkAuthorization = std::shared_ptr<void>(std::move(handle));
+        }
+        service->send(std::move(command));
+        if (ui->visible())
+            ui->request();
     }
 } *application{};
 void CALLBACK foreground(HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, DWORD, DWORD eventTime) {
@@ -102,14 +111,14 @@ LRESULT CALLBACK hostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_TIMER:
         if (w == 1) {
-            a->observe();
+            a->observe(-1, nullptr, true);
             if (++a->heartbeat % 5 == 0 && a->ui->visible())
                 a->ui->request();
         }
         return 0;
     case tt::WM_SHOW:
         if (a->ui)
-            a->ui->show(w == 1);
+            a->ui->show(static_cast<tt::ReminderSection>(w));
         return 0;
     case WM_COPYDATA: {
         auto data = reinterpret_cast<COPYDATASTRUCT *>(l);
@@ -144,21 +153,19 @@ LRESULT CALLBACK hostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             a->menu();
             break;
         case NIN_BALLOONUSERCLICK:
-            a->ui->show(true);
+            a->ui->show(a->balloonSection);
             break;
         }
         return 0;
     case WM_COMMAND:
         if (LOWORD(w) == 1)
             a->ui->show();
-        else if (LOWORD(w) == 2)
-            a->toggle();
+        else if (LOWORD(w) == 2 && a->service)
+            a->configureUsage(HIWORD(w) != 0);
         else if (LOWORD(w) == 3)
             DestroyWindow(h);
-        else if (LOWORD(w) == 4 && !a->paused)
-            a->toggle();
-        else if (LOWORD(w) == 5 && a->paused)
-            a->toggle();
+        else if (LOWORD(w) == 6 || LOWORD(w) == 7)
+            a->configureNetwork(LOWORD(w) == 6, HIWORD(w) == 1);
         return 0;
     case tt::WM_SNAPSHOT: {
         std::unique_ptr<tt::Snapshot> snapshot(reinterpret_cast<tt::Snapshot *>(l));
@@ -169,6 +176,7 @@ LRESULT CALLBACK hostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case tt::WM_NOTICE: {
         std::unique_ptr<tt::ReminderEvent> event(reinterpret_cast<tt::ReminderEvent *>(l));
         if (!tt::showToast(*event)) {
+            a->balloonSection = tt::reminderSection(*event);
             a->tray.uFlags = NIF_INFO | NIF_SHOWTIP;
             auto title = tt::reminderTitle(*event);
             wcsncpy_s(a->tray.szInfoTitle, title.c_str(), _TRUNCATE);
@@ -229,13 +237,46 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     InitCommonControlsEx(&controls);
     int argc{};
     auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    bool background = false, reminders = false, stop = false, pause = false, resume = false,
-         weekly = false, shortcut = false, install = false;
+    if (!argv)
+        return 2;
+    if (argc >= 2 && (wcscmp(argv[1], L"--network-setup") == 0 ||
+                      wcscmp(argv[1], L"--network-remove") == 0 ||
+                      wcscmp(argv[1], L"--unregister-network") == 0)) {
+        const bool uninstall = wcscmp(argv[1], L"--unregister-network") == 0;
+        DWORD result = ERROR_INVALID_PARAMETER;
+        if (argc == 3 && !uninstall) {
+            result = tt::network::isElevated()
+                         ? tt::network::provisionCollector(argv[2], wcscmp(argv[1], L"--network-remove") == 0)
+                         : ERROR_ELEVATION_REQUIRED;
+        } else if (uninstall && (argc == 2 || (argc == 3 && wcscmp(argv[2], L"--silent") == 0))) {
+            const auto sid = tt::network::currentUserSid();
+            auto collector = tt::network::collectorPath(sid);
+            const bool deployed = !collector.empty() &&
+                GetFileAttributesW(collector.parent_path().c_str()) != INVALID_FILE_ATTRIBUTES;
+            result = ERROR_SUCCESS;
+            if (deployed || tt::network::collectorInstalled(sid)) {
+                if (tt::network::isElevated()) {
+                    result = tt::network::provisionCollector(sid, true);
+                } else if (argc == 3) {
+                    result = ERROR_ELEVATION_REQUIRED;
+                } else {
+                    auto process = tt::network::authorizeCollector(nullptr, true, result);
+                    if (process && (WaitForSingleObject(process.get(), INFINITE) != WAIT_OBJECT_0 ||
+                                    !GetExitCodeProcess(process.get(), &result)))
+                        result = GetLastError();
+                }
+            }
+        }
+        LocalFree(argv);
+        return static_cast<int>(result);
+    }
+    bool background = false, stop = false, weekly = false, shortcut = false, install = false;
+    auto reminderPage = tt::ReminderSection::None;
     std::filesystem::path directory, render;
     std::string date, selected;
-    int renderPage = 0, renderWidth = 1140, renderHeight = 810;
+    int renderPage = 0, renderWidth = 1140, renderHeight = 810, renderScroll = 0;
     std::optional<tt::ReminderAction> action;
-    bool invalidUri = false;
+    bool invalidOption = false;
     for (int i = 1; i < argc; i++) {
         std::wstring arg = argv[i];
         if (arg == L"--data-dir" && i + 1 < argc)
@@ -243,22 +284,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         else if (arg == L"--background")
             background = true;
         else if (arg == L"--limits" || arg == L"--reminders")
-            reminders = true;
+            reminderPage = tt::ReminderSection::General;
         else if (_wcsnicmp(arg.c_str(), L"timetrace:", 10) == 0) {
             auto request = tt::parseReminderUri(arg);
             if (!request)
-                invalidUri = true;
+                invalidOption = true;
             else if (request->action) {
                 action = request->action;
                 background = true;
-            } else
-                reminders = true;
+            } else {
+                reminderPage = request->section;
+            }
         } else if (arg == L"--stop")
             stop = true;
-        else if (arg == L"--pause")
-            pause = true;
-        else if (arg == L"--resume")
-            resume = true;
         else if (arg == L"--register-shortcut")
             shortcut = true;
         else if (arg == L"--register-install")
@@ -269,6 +307,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             renderWidth = _wtoi(argv[++i]);
         else if (arg == L"--render-height" && i + 1 < argc)
             renderHeight = _wtoi(argv[++i]);
+        else if (arg == L"--render-scroll" && i + 1 < argc)
+            renderScroll = _wtoi(argv[++i]);
         else if (arg == L"--date" && i + 1 < argc)
             date = tt::utf8(argv[++i]);
         else if (arg == L"--week")
@@ -278,15 +318,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             renderPage = page == L"settings"                         ? 2
                          : page == L"limits" || page == L"reminders" ? 1
                          : page == L"detail"                         ? 3
+                         : page == L"network"                        ? 4
                                                                      : 0;
         } else if (arg == L"--app-id" && i + 1 < argc)
             selected = tt::utf8(argv[++i]);
+        else
+            invalidOption = true;
     }
     LocalFree(argv);
     if (renderWidth < 920 || renderWidth > 3840 || renderHeight < 680 || renderHeight > 2160)
         return 2;
-    if (invalidUri ||
-        (action && (stop || pause || resume || !render.empty() || install || shortcut)))
+    if (invalidOption || (action && (stop || !render.empty() || install || shortcut)))
         return 2;
     try {
         if (shortcut)
@@ -301,31 +343,48 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         if (!render.empty()) {
             tt::Storage db(directory / L"data.db");
             tt::Ui ui(nullptr, nullptr, directory);
-            auto s =
-                db.snapshot(date.empty() ? tt::localDay(tt::utcNow()) : date, weekly, selected);
-            tt::ReminderEngine engine("preview");
-            auto today = tt::localDay(tt::utcNow());
-            engine.load(db.reminderRules(), db.reminderStates(today), db.dailyUsage(today), today,
-                        true);
-            s.reminders = engine.views();
-            for (auto &view : s.reminders) {
-                for (const auto &app : s.catalog)
-                    if (app.id == view.rule.app) {
-                        view.name = app.name;
-                        view.icon = tt::loadAppIcon(app.path);
-                    }
-                if (view.name.empty() && view.rule.kind == tt::ReminderKind::App) {
-                    std::wstring path;
-                    view.name = db.displayName(view.rule.app, &path);
-                    view.icon = tt::loadAppIcon(path);
+            const auto today = tt::localDay(tt::utcNow());
+            const auto page = static_cast<tt::ViewPage>(renderPage);
+            tt::Snapshot s;
+            s.day = date.empty() ? today : date;
+            s.weekly = weekly;
+            if (page == tt::ViewPage::Usage || page == tt::ViewPage::Detail)
+                s = db.snapshot(s.day, weekly, selected);
+            if ((page == tt::ViewPage::Network || page == tt::ViewPage::Reminders) &&
+                std::filesystem::exists(directory / L"network.db")) {
+                tt::NetworkStorage networkDb(directory / L"network.db");
+                const auto mapping = db.appMappings();
+                if (page == tt::ViewPage::Network)
+                    s.network = networkDb.snapshot(s.day, s.weekly, db, mapping);
+                else {
+                    networkDb.reminderView(s.network, today, db, mapping, false);
                 }
+                for (auto &row : s.network.apps)
+                    row.icon = tt::loadAppIcon(row.app.path);
+                for (auto &row : s.network.reminders)
+                    row.icon = tt::loadAppIcon(row.app.path);
+            }
+            s.usageEnabled = db.getSetting("usage.enabled", "1") == "1";
+            s.network.status.enabled = db.getSetting("network.enabled", "0") == "1";
+            s.network.status.phase = s.network.status.enabled ? tt::NetworkPhase::Recording
+                                                             : tt::NetworkPhase::Off;
+            if (page == tt::ViewPage::Reminders || page == tt::ViewPage::Detail) {
+                tt::ReminderEngine engine("preview");
+                engine.load(db.reminderRules(), db.reminderStates(today), db.dailyUsage(today), today, true);
+                s.reminders = engine.views();
+                for (auto &view : s.reminders)
+                    if (view.rule.kind == tt::ReminderKind::App) {
+                        std::wstring path;
+                        view.name = db.displayName(view.rule.app, &path);
+                        view.icon = tt::loadAppIcon(path);
+                    }
             }
             for (auto &row : s.apps)
                 row.icon = tt::loadAppIcon(row.app.path);
             if (!s.selected.app.id.empty())
                 s.selected.icon = tt::loadAppIcon(s.selected.app.path);
             return ui.renderPng(render, std::move(s), renderPage, selected, renderWidth,
-                                renderHeight)
+                                renderHeight, renderScroll)
                        ? 0
                        : 3;
         }
@@ -338,7 +397,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         auto mutexName = L"Local\\TimeTrace." + identity;
         HANDLE mutex = CreateMutexW(nullptr, FALSE, mutexName.c_str());
         bool existing = GetLastError() == ERROR_ALREADY_EXISTS;
-        if (existing || stop || pause || resume) {
+        if (existing || stop) {
             HWND other = FindWindowW(L"TimeTrace.Host", hostName.c_str());
             for (int i = 0; existing && !other && i < 20; i++) {
                 Sleep(50);
@@ -361,7 +420,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                     CloseHandle(mutex);
                 return ok && delivered ? 0 : 5;
             }
-            if (other && !(background && !stop && !pause && !resume && !reminders)) {
+            if (other && (stop || !background || reminderPage != tt::ReminderSection::None)) {
                 DWORD otherPid{};
                 GetWindowThreadProcessId(other, &otherPid);
                 HANDLE exiting = stop ? OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -373,15 +432,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                     return 5;
                 }
                 AllowSetForegroundWindow(otherPid);
-                PostMessageW(other,
-                             stop              ? tt::WM_STOP
-                             : pause || resume ? WM_COMMAND
-                                               : tt::WM_SHOW,
-                             pause       ? 4
-                             : resume    ? 5
-                             : reminders ? 1
-                                         : 0,
-                             0);
+                PostMessageW(other, stop ? tt::WM_STOP : tt::WM_SHOW,
+                             static_cast<WPARAM>(reminderPage), 0);
                 if (exiting) {
                     auto result = WaitForSingleObject(exiting, 10000);
                     DWORD exitCode{};
@@ -410,10 +462,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         application = &state;
         state.directory = directory;
         state.locked = sessionLocked();
-        {
-            tt::Storage db(directory / L"data.db");
-            state.paused = db.getSetting("paused", "0") == "1";
-        }
         WNDCLASSW wc{};
         wc.hInstance = instance;
         wc.lpfnWndProc = hostProc;
@@ -426,14 +474,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         state.service = std::make_unique<tt::Service>(directory, state.host);
         state.ui = std::make_unique<tt::Ui>(state.service.get(), state.host, directory);
         state.addTray();
-        state.updateTray();
         WTSRegisterSessionNotification(state.host, NOTIFY_FOR_THIS_SESSION);
         state.hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
                                      foreground, 0, 0, WINEVENT_OUTOFCONTEXT);
         if (!state.hook)
             throw std::runtime_error("Cannot subscribe to foreground events");
         SetTimer(state.host, 1, 1000, nullptr);
-        state.observe();
+        state.observe(-1, nullptr, true);
         if (action) {
             tt::Command command;
             command.kind = tt::Command::ActOnReminder;
@@ -441,7 +488,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             state.service->send(std::move(command));
         }
         if (!background)
-            state.ui->show(reminders);
+            state.ui->show(reminderPage);
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
             TranslateMessage(&msg);

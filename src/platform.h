@@ -16,7 +16,7 @@ struct Sample {
     Millis tick{}, utc{}, lastInput{};
     HWND window{};
     DWORD pid{};
-    bool paused{}, locked{}, sleeping{};
+    bool locked{}, sleeping{}, heartbeat{};
 };
 struct Command {
     enum Kind {
@@ -31,7 +31,12 @@ struct Command {
         Rename,
         Merge,
         Unmerge,
-        SetPrimary
+        SetPrimary,
+        ConfigureUsage,
+        ConfigureNetwork,
+        ClearNetwork,
+        SetNetworkRule,
+        RemoveNetworkRule
     } kind{Observe};
     Sample sample;
     std::string app, day;
@@ -49,6 +54,10 @@ struct Command {
     std::vector<std::string> mergeApps;
     std::string destination;
     bool confirmed{};
+    ViewPage page{ViewPage::Usage};
+    bool reminderChoices{};
+    DWORD networkError{};
+    std::shared_ptr<void> networkAuthorization;
 };
 class AppResolver {
   public:
@@ -56,6 +65,7 @@ class AppResolver {
     ~AppResolver();
     ResolvedApp resolve(HWND window, DWORD pid);
     ResolvedApp identify(const AppInfo &app);
+    ResolvedApp identifyNetwork(const std::wstring &path, const std::wstring &appId);
     std::vector<MergeCandidate> mergeCandidates(const std::vector<AppInfo> &catalog,
                                                 const std::string &current);
 
@@ -83,7 +93,7 @@ class Service {
 };
 std::filesystem::path executablePath();
 std::filesystem::path dataPath();
-Sample captureSample(bool paused, bool locked, bool sleeping, Millis eventTick = -1,
+Sample captureSample(bool locked, bool sleeping, Millis eventTick = -1,
                      HWND eventWindow = nullptr);
 bool autoStartEnabled();
 bool setAutoStart(bool enabled);

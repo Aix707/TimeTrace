@@ -5,14 +5,15 @@
 namespace tt::ui {
 struct Prompt {
     enum Kind { Reminder, Rename, Merge, AddReminder, GroupMembers, MoveMember } kind{Reminder};
-    HWND edit{}, combo{}, list{}, related{}, count{}, detail{};
+    HWND edit{}, combo{}, unit{}, type{}, thresholdLabel{}, list{}, related{}, count{}, detail{};
     HFONT font{};
     HIMAGELIST images{};
-    std::wstring appName, text;
+    std::wstring appName, text, reminderStatus;
     Millis baseUsed{};
     int minutes{60}, result{-1};
-    bool device{}, accepted{};
-    std::vector<AppInfo> choices;
+    int64_t bytes{networkGB};
+    bool device{}, network{}, accepted{}, canRemove{}, removed{};
+    std::vector<AppInfo> choices, trafficChoices;
     std::string target;
     std::vector<MergeCandidate> mergeCandidates;
     std::vector<bool> checked;

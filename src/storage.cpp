@@ -315,13 +315,11 @@ Snapshot Storage::snapshot(const std::string &day, bool weekly, const std::strin
     rows.text(1, from);
     rows.text(2, to);
     while (rows.step()) {
-        AppRow r{{rows.text(0), wide(rows.text(1)), wide(rows.text(2)), rows.integer(4) != 0},
-                 rows.integer(3)};
-        out.total += r.used;
+        const auto used = rows.integer(3);
+        out.total += used;
         if (rows.integer(5))
-            out.apps.push_back(std::move(r));
-        else
-            out.unidentified += r.used;
+            out.apps.push_back({{rows.text(0), wide(rows.text(1)), wide(rows.text(2)),
+                                 rows.integer(4) != 0}, used});
     }
     Statement buckets(
         db_, weekly ? "SELECT s.day,0,SUM(s.duration) FROM segments s LEFT JOIN app_links m "
@@ -356,11 +354,9 @@ Snapshot Storage::snapshot(const std::string &day, bool weekly, const std::strin
         if (chosen != out.catalog.end())
             out.selected = {*chosen, out.selectedTotal};
         if (chosen == out.catalog.end()) {
-            Statement metadata(db_, "SELECT path FROM apps WHERE id=?1");
-            metadata.text(1, selection);
-            if (metadata.step())
-                out.selected = {{selection, displayName(selection), wide(metadata.text(0)), false},
-                                out.selectedTotal};
+            std::wstring path;
+            auto name = displayName(selection, &path);
+            out.selected = {{selection, std::move(name), std::move(path), false}, out.selectedTotal};
         }
         Statement members(
             db_,
@@ -401,6 +397,18 @@ void Storage::setSetting(const std::string &key, const std::string &value) {
     s.text(1, key);
     s.text(2, value);
     s.step();
+}
+void Storage::migrateStatisticsSettings() {
+    if (getSetting("paused").empty())
+        return;
+    Transaction transaction(db_);
+    if (const auto paused = getSetting("paused"); !paused.empty()) {
+        setSetting("usage.enabled", paused == "1" ? "0" : "1");
+        if (paused == "1")
+            setSetting("network.enabled", "0");
+        execSql(db_, "DELETE FROM settings WHERE key='paused'");
+    }
+    transaction.commit();
 }
 void Storage::clear() {
     Transaction transaction(db_);

@@ -51,6 +51,13 @@ std::optional<NotificationRequest> parseReminderUri(std::wstring_view input) {
         return {};
     if (question == std::string::npos)
         return NotificationRequest{};
+    if (base == "timetrace://reminders") {
+        const auto query = uri.substr(question + 1);
+        if (query == "section=traffic")
+            return NotificationRequest{{}, ReminderSection::Traffic};
+        if (query == "section=apps")
+            return NotificationRequest{{}, ReminderSection::Apps};
+    }
     if (uri.back() == '&')
         return {};
     if (base != "timetrace://reminders")
@@ -110,12 +117,26 @@ std::optional<ReminderAction> parseReminderWire(const ReminderActionWire &wire) 
     return ReminderAction{static_cast<ReminderAction::Kind>(wire.kind), wire.rule, token};
 }
 std::wstring reminderTitle(const ReminderEvent &event) {
+    if (event.rule.kind == ReminderKind::Network)
+        return event.rule.app.empty() ? L"每日总流量提醒" : L"应用流量提醒";
     return event.rule.kind == ReminderKind::Device ? L"休息提醒" : L"应用提醒";
 }
 std::wstring reminderBody(const ReminderEvent &event) {
+    if (event.rule.kind == ReminderKind::Network) {
+        const std::wstring label = event.rule.app.empty() ? L"总流量"
+            : event.name.empty() ? L"应用流量" : event.name + L" 流量";
+        return label + L"已达 " + formatNetworkThreshold(event.rule.threshold) + L"。今日 " +
+               formatNetworkBytes(event.used);
+    }
     return event.rule.kind == ReminderKind::Device
                ? L"已连续使用 " + formatDuration(event.used)
-               : event.name + L" 今日已用 " + formatDuration(event.used);
+               : (event.name.empty() ? L"该应用" : event.name) + L" 今日已用 " +
+                     formatDuration(event.used);
+}
+ReminderSection reminderSection(const ReminderEvent &event) {
+    if (event.rule.kind != ReminderKind::Network)
+        return ReminderSection::General;
+    return event.rule.app.empty() ? ReminderSection::Traffic : ReminderSection::Apps;
 }
 std::wstring reminderToastXml(const ReminderEvent &event) {
     auto action = [&](ReminderAction::Kind kind, const wchar_t *label) {
@@ -123,10 +144,19 @@ std::wstring reminderToastXml(const ReminderEvent &event) {
                L"\" arguments=\"" + escape(reminderActionUri({kind, event.rule.id, event.token})) +
                L"\"/>";
     };
-    return L"<toast activationType=\"protocol\" launch=\"timetrace://reminders\"><visual><binding "
+    std::wstring uri = L"timetrace://reminders";
+    switch (reminderSection(event)) {
+    case ReminderSection::Traffic: uri += L"?section=traffic"; break;
+    case ReminderSection::Apps: uri += L"?section=apps"; break;
+    default: break;
+    }
+    auto body = L"<toast activationType=\"protocol\" launch=\"" + uri + L"\"><visual><binding "
            L"template=\"ToastGeneric\"><text>" +
            escape(reminderTitle(event)) + L"</text><text>" + escape(reminderBody(event)) +
-           L"</text></binding></visual><actions>" +
+           L"</text></binding></visual>";
+    if (event.rule.kind == ReminderKind::Network)
+        return body + L"</toast>";
+    return body + L"<actions>" +
            action(ReminderAction::Snooze, L"再使用 5 分钟后提醒") +
            action(ReminderAction::MuteToday, L"今日不再提醒") + L"</actions></toast>";
 }

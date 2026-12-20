@@ -1,4 +1,6 @@
 #include "platform.h"
+#include "network_monitor.h"
+#include "network_storage.h"
 #include "reminders.h"
 #include <algorithm>
 #include <set>
@@ -32,7 +34,17 @@ void Service::run() {
         if (FAILED(apartment))
             throw std::runtime_error("Cannot initialize background apartment");
         Storage db(directory_ / L"data.db");
+        db.migrateStatisticsSettings();
         AppResolver resolver;
+        bool usageEnabled = db.getSetting("usage.enabled", "1") == "1";
+        bool networkEnabled = db.getSetting("network.enabled", "0") == "1";
+        NetworkMonitor network(networkEnabled);
+        std::unique_ptr<NetworkStorage> networkDb;
+        auto networkPath = directory_ / L"network.db";
+        std::wstring networkError;
+        uint64_t networkSaved = GetTickCount64();
+        bool networkMappingDirty = true, networkCheckDue = false;
+        std::map<std::pair<std::wstring, std::wstring>, std::string> networkSources;
         GUID guid{};
         if (FAILED(CoCreateGuid(&guid)))
             throw std::runtime_error("Cannot create reminder session identity");
@@ -96,7 +108,12 @@ void Service::run() {
             auto day = engine.day();
             engine.load(db.reminderRules(), db.reminderStates(day), db.dailyUsage(day), day,
                         resetDevice);
-            mapping = db.appMappings();
+            auto current = db.appMappings();
+            if (current != mapping) {
+                mapping = std::move(current);
+                networkMappingDirty = true;
+                networkCheckDue = true;
+            }
         };
         bool mappingsChanged = false;
         auto consume = [&] {
@@ -140,8 +157,20 @@ void Service::run() {
             }
         };
         auto available = [&] {
-            return latest.tick > 0 && !latest.paused && !latest.locked && !latest.sleeping &&
+            return usageEnabled && latest.tick > 0 && !latest.locked && !latest.sleeping &&
                    latest.tick - latest.lastInput < kIdleMs;
+        };
+        auto postNotice = [&](ReminderEvent event) {
+            if (!event.rule.app.empty()) {
+                try {
+                    event.name = db.displayName(event.rule.app);
+                } catch (const std::exception &) {
+                    // The event is committed. A metadata error can only affect its label.
+                }
+            }
+            auto message = std::make_unique<ReminderEvent>(std::move(event));
+            if (PostMessageW(target_, WM_NOTICE, 0, reinterpret_cast<LPARAM>(message.get())))
+                message.release();
         };
         auto evaluate = [&] {
             if (!engine.due(available()))
@@ -154,24 +183,170 @@ void Service::run() {
                 engine = std::move(before);
                 throw;
             }
-            for (auto &event : events) {
-                for (const auto &app : db.applications())
-                    if (app.id == event.rule.app)
-                        event.name = app.name;
-                auto p = new ReminderEvent(std::move(event));
-                if (!PostMessageW(target_, WM_NOTICE, 0, reinterpret_cast<LPARAM>(p)))
-                    delete p;
+            for (auto &event : events)
+                postNotice(std::move(event));
+        };
+        auto openNetworkDb = [&](bool create = false) -> NetworkStorage * {
+            if (!networkDb) {
+                std::error_code missing;
+                if (create || !network.samples().empty() || !network.incomplete().empty() ||
+                    std::filesystem::exists(networkPath, missing))
+                    networkDb = std::make_unique<NetworkStorage>(networkPath);
+                else if (missing)
+                    throw std::system_error(missing);
+            }
+            if (networkDb && networkMappingDirty) {
+                networkDb->reconcileRules(mapping);
+                networkMappingDirty = false;
+            }
+            return networkDb.get();
+        };
+        auto syncNetworkRules = [&] {
+            if (!networkMappingDirty)
+                return;
+            try {
+                openNetworkDb();
+            } catch (...) {
+                // Time groups and reminders remain available while the network DB is busy.
+                networkError = L"暂时无法更新流量提醒的归属";
+            }
+        };
+        auto pollNetwork = [&](bool sleeping) {
+            try {
+                const auto phase = network.status().phase;
+                network.poll(sleeping);
+                if (phase != NetworkPhase::Recording &&
+                    network.status().phase == NetworkPhase::Recording)
+                    networkCheckDue = true;
+                if (networkEnabled != network.status().enabled) {
+                    db.setSetting("network.enabled", network.status().enabled ? "1" : "0");
+                    networkEnabled = network.status().enabled;
+                }
+            } catch (...) {
+                networkError = L"暂时无法更新网络统计";
+            }
+        };
+        auto saveNetwork = [&](bool allowNotify = true) {
+            networkSaved = GetTickCount64();
+            const bool pendingTraffic = !network.samples().empty() || !network.incomplete().empty();
+            const bool recording = allowNotify && !latest.sleeping &&
+                                   network.status().phase == NetworkPhase::Recording;
+            if (!pendingTraffic && !recording)
+                return;
+            std::vector<NetworkThreshold> events;
+            bool newSources = false;
+            try {
+                const auto today = localDay(utcNow());
+                if (!pendingTraffic) {
+                    if (!networkDb && !networkCheckDue)
+                        return;
+                    auto store = openNetworkDb();
+                    if (!store) {
+                        networkCheckDue = false;
+                        return;
+                    }
+                    if (!networkCheckDue && !store->reminderDayChanged(today))
+                        return;
+                }
+                std::vector<NetworkUsage> rows;
+                rows.reserve(network.samples().size());
+                for (const auto &[key, bytes] : network.samples()) {
+                    const auto &[day, path, appId] = key;
+                    auto name = std::make_pair(identityPath(path), appId);
+                    auto found = networkSources.find(name);
+                    if (found == networkSources.end()) {
+                        auto app = resolver.identifyNetwork(path, appId);
+                        if (app.source.identified && !app.source.id.empty() &&
+                            !mapping.contains(app.source.id) &&
+                            !registered.contains(app.source.id)) {
+                            // Persist time with the old grouping before adding an identity.
+                            if (!newSources) {
+                                consume();
+                                persist();
+                            }
+                            db.registerApp(app.source, app.representative);
+                            mappingsChanged = newSources = true;
+                        }
+                        if (networkSources.size() >= 256)
+                            networkSources.erase(networkSources.begin());
+                        found = networkSources.emplace(std::move(name), app.source.identified
+                                                            ? app.source.id : std::string{}).first;
+                    }
+                    rows.push_back({day, found->second, bytes});
+                }
+                if (newSources || mappingsChanged) {
+                    reload();
+                    mappingsChanged = false;
+                }
+                events = openNetworkDb()->save(rows, network.incomplete(), today, mapping, recording);
+                network.clearPending();
+                networkCheckDue = false;
+                networkError.clear();
+            } catch (...) {
+                // Keep the aggregate for the next attempt. Identity registration is idempotent.
+                networkError = L"暂时无法保存流量记录";
+            }
+            for (const auto &event : events) {
+                ReminderEvent notice;
+                notice.rule.kind = ReminderKind::Network;
+                notice.rule.app = event.rule.app;
+                notice.rule.threshold = event.rule.threshold;
+                notice.used = event.used;
+                postNotice(std::move(notice));
             }
         };
         auto snapshot = [&](const Command &command) {
-            auto data =
-                std::make_unique<Snapshot>(db.snapshot(command.day, command.weekly, command.app));
-            data->reminders = engine.views();
+            auto data = std::make_unique<Snapshot>();
+            std::wstring readError;
+            data->day = command.day;
+            data->weekly = command.weekly;
+            if (command.page == ViewPage::Network) {
+                try {
+                    if (auto store = openNetworkDb())
+                        data->network = store->snapshot(command.day, command.weekly, db, mapping);
+                } catch (...) {
+                    readError = L"无法读取流量记录";
+                }
+            } else if (command.page == ViewPage::Usage || command.page == ViewPage::Detail) {
+                *data = db.snapshot(command.day, command.weekly, command.app);
+            }
+            if (command.page == ViewPage::Detail || command.page == ViewPage::Reminders)
+                data->reminders = engine.views();
+            data->page = command.page;
+            data->ready = true;
+            data->network.status = network.status();
+            if (command.page == ViewPage::Reminders) {
+                try {
+                    if (auto store = openNetworkDb())
+                        store->reminderView(data->network, localDay(utcNow()), db, mapping,
+                                            command.reminderChoices);
+                } catch (...) {
+                    data->network.totalReminder = {};
+                    data->network.reminders.clear();
+                    data->network.reminderChoices.clear();
+                    data->network.reminderChoicesLoaded = false;
+                    data->network.reminderReadFailed = true;
+                    readError = L"无法读取流量提醒";
+                }
+                if (command.reminderChoices && !data->network.reminderChoicesLoaded) {
+                    data->network.reminderChoices = db.applications();
+                    data->network.reminderChoicesLoaded = true;
+                }
+            }
+            if (!readError.empty() || !networkError.empty()) {
+                if (data->network.status.phase != NetworkPhase::Authorization)
+                    data->network.status.phase = NetworkPhase::Unavailable;
+                data->network.status.message = readError.empty() ? networkError : std::move(readError);
+            }
             data->request = command.request;
             data->memberIcons = command.memberIcons;
             std::unordered_map<std::string, const AppInfo *> sources;
             for (const auto &app : data->catalog)
                 sources.emplace(app.id, &app);
+            for (const auto &row : data->network.apps)
+                sources.emplace(row.app.id, &row.app);
+            for (const auto &row : data->network.reminders)
+                sources.emplace(row.app.id, &row.app);
             for (const auto &member : data->members)
                 sources.insert_or_assign(member.app.id, &member.app);
             if (!data->selected.app.id.empty())
@@ -204,6 +379,12 @@ void Service::run() {
                 view.name = found->second->name;
             }
             auto needed = command.iconApps;
+            if (needed.empty() && command.page == ViewPage::Network)
+                for (const auto &row : data->network.apps) {
+                    if (needed.size() >= std::min<size_t>(64, command.iconCount))
+                        break;
+                    needed.push_back(row.app.id);
+                }
             if (needed.empty())
                 for (const auto &row : data->apps) {
                     if (needed.size() >= std::min<size_t>(64, command.iconCount))
@@ -240,6 +421,10 @@ void Service::run() {
             };
             for (auto &row : data->apps)
                 row.icon = icon(row.app);
+            for (auto &row : data->network.apps)
+                row.icon = icon(row.app);
+            for (auto &row : data->network.reminders)
+                row.icon = icon(row.app);
             data->selected.icon = icon(data->selected.app);
             if (command.memberIcons)
                 for (auto &member : data->members)
@@ -249,12 +434,13 @@ void Service::run() {
             for (auto &view : data->reminders)
                 if (auto found = sources.find(view.rule.app); found != sources.end())
                     view.icon = icon(*found->second);
-            data->paused = latest.paused;
-            data->error = error;
+            data->usageEnabled = usageEnabled;
+            if (data->error.empty())
+                data->error = error;
             if (PostMessageW(target_, WM_SNAPSHOT, 0, reinterpret_cast<LPARAM>(data.get())))
                 data.release();
         };
-        bool previousPaused = false, stop = false;
+        bool stop = false;
         unsigned stopAttempts{};
         while (!stop) {
             Command command;
@@ -267,11 +453,20 @@ void Service::run() {
             try {
                 error.clear();
                 switch (command.kind) {
+                case Command::ConfigureUsage:
+                    if (command.enabled == usageEnabled)
+                        break;
+                    db.setSetting("usage.enabled", command.enabled ? "1" : "0");
+                    usageEnabled = command.enabled;
+                    [[fallthrough]];
                 case Command::Observe: {
                     if (latest.tick && command.sample.tick < latest.tick)
                         break;
+                    const bool networkTransition = latest.sleeping != command.sample.sleeping;
                     latest = command.sample;
-                    bool collecting = !latest.paused && !latest.locked && !latest.sleeping;
+                    if (latest.heartbeat || networkTransition)
+                        pollNetwork(latest.sleeping);
+                    bool collecting = usageEnabled && !latest.locked && !latest.sleeping;
                     auto app =
                         collecting ? resolver.resolve(latest.window, latest.pid) : ResolvedApp{};
                     if (!app.source.id.empty()) {
@@ -290,19 +485,20 @@ void Service::run() {
                         {latest.tick, latest.utc, latest.lastInput, app.source.id, collecting});
                     consume();
                     changeDay(localDay(latest.utc));
-                    if (previousPaused != latest.paused) {
-                        db.setSetting("paused", latest.paused ? "1" : "0");
-                        previousPaused = latest.paused;
-                    }
                     evaluate();
-                    if (latest.tick - savedTick >= 5000)
+                    if (command.kind == Command::ConfigureUsage || latest.tick - savedTick >= 5000)
                         persist();
+                    if ((latest.heartbeat || networkTransition) &&
+                        (networkTransition || GetTickCount64() - networkSaved >= 5000))
+                        saveNetwork();
                     break;
                 }
                 case Command::Query:
                     consume();
-                    persist();
-                    evaluate();
+                    if (command.page != ViewPage::Network && command.page != ViewPage::Settings) {
+                        persist();
+                        evaluate();
+                    }
                     snapshot(command);
                     break;
                 case Command::ReleaseView:
@@ -338,36 +534,33 @@ void Service::run() {
                     break;
                 }
                 case Command::Rename:
-                    consume();
-                    persist();
-                    db.renameApp(command.app, command.name, command.confirmed);
-                    reload();
-                    evaluate();
-                    break;
                 case Command::Merge:
-                    consume();
-                    persist();
-                    if (command.mergeApps.empty())
-                        db.mergeApps(command.app, command.target);
-                    else
-                        db.mergeApps(command.mergeApps, command.target);
-                    reload();
-                    evaluate();
-                    break;
                 case Command::Unmerge:
+                case Command::SetPrimary: {
                     consume();
                     persist();
-                    db.moveMember(command.app, command.target, command.destination, command.name);
+                    switch (command.kind) {
+                    case Command::Rename:
+                        db.renameApp(command.app, command.name, command.confirmed);
+                        break;
+                    case Command::Merge:
+                        if (command.mergeApps.empty())
+                            db.mergeApps(command.app, command.target);
+                        else
+                            db.mergeApps(command.mergeApps, command.target);
+                        break;
+                    case Command::Unmerge:
+                        db.moveMember(command.app, command.target, command.destination, command.name);
+                        break;
+                    default:
+                        db.setPrimary(command.app, command.target, command.confirmed);
+                        break;
+                    }
                     reload();
+                    syncNetworkRules();
                     evaluate();
                     break;
-                case Command::SetPrimary:
-                    consume();
-                    persist();
-                    db.setPrimary(command.app, command.target, command.confirmed);
-                    reload();
-                    evaluate();
-                    break;
+                }
                 case Command::Clear:
                     db.clear();
                     pending.clear();
@@ -375,10 +568,54 @@ void Service::run() {
                     timeline.reset();
                     reload(true);
                     break;
+                case Command::ConfigureNetwork:
+                    network.configure(command.enabled, std::move(command.networkAuthorization),
+                                      command.networkError);
+                    pollNetwork(latest.sleeping);
+                    saveNetwork();
+                    break;
+                case Command::SetNetworkRule:
+                case Command::RemoveNetworkRule: {
+                    auto app = command.app;
+                    if (!app.empty()) {
+                        auto target = mapping.find(app);
+                        if (target == mapping.end() || target->second.empty() ||
+                            target->second == "app:unidentified" || db.displayName(target->second).empty())
+                            throw std::runtime_error("请选择已识别的应用。");
+                        app = target->second;
+                    }
+                    auto *store = openNetworkDb(true);
+                    if (command.kind == Command::SetNetworkRule)
+                        store->setRule({app, command.value, command.enabled});
+                    else
+                        store->removeRule(app);
+                    networkError.clear();
+                    networkCheckDue = true;
+                    saveNetwork();
+                    break;
+                }
+                case Command::ClearNetwork:
+                    try {
+                        network.finish();
+                        if (auto store = openNetworkDb())
+                            store->clear();
+                        network.clearPending();
+                        networkError.clear();
+                    } catch (...) {
+                        networkError = L"无法清除流量记录";
+                    }
+                    pollNetwork(latest.sleeping);
+                    break;
                 case Command::Stop:
+                    network.finish();
+                    saveNetwork(false);
                     consume();
                     persist();
-                    shutdownSaved_ = true;
+                    shutdownSaved_ = network.samples().empty() && network.incomplete().empty();
+                    if (!shutdownSaved_ && stopAttempts++ == 0) {
+                        send({Command::Stop});
+                        break;
+                    }
                     stop = true;
                     break;
                 }
